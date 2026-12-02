@@ -4,7 +4,7 @@
 // commit log); every release bumps APP_VERSION here AND in package.json,
 // backend/zargar/__init__.py and backend/pyproject.toml.
 
-export const APP_VERSION = "0.9.68";
+export const APP_VERSION = "0.9.69";
 
 export type ChangeTag = "major" | "new" | "improved" | "fixed" | "security";
 
@@ -17,6 +17,9 @@ export interface Release {
 }
 
 export const CHANGELOG: Release[] = [
+  {version:"0.9.69",date:"2026-12-02",title:"No false 'needs a person' alerts after a restart",items:[
+    {tag:"fixed",text:"Positions: while the IB Gateway is on the other account type, the failed-exit watchdog no longer 'retries' a held paper exit five times and then raises a critical 'close it at the broker' alert - the hold's own 6-hourly notice covers it"},
+  ]},
   {version:"0.9.68",date:"2026-12-02",title:"Option chains load again",items:[
     {tag:"fixed",text:"Option chains: CBOE moved its free delayed-quote feed and blocked plain requests (403), so chain reads failed and option tips could not be verified - the app now uses the new address"},
   ]},
