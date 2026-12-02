@@ -66,3 +66,26 @@ def test_a_disconnected_venue_is_held_like_a_mismatch():
     assert om.account_mismatch("p1") is None
     om._positions = SimpleNamespace(portfolio=lambda pid: {"id": pid, "kind": "sim"})
     assert om.account_mismatch("p1") is None                       # sim books are never held
+
+
+async def test_the_failed_exit_watchdog_waits_while_the_account_type_mismatches(fresh_db, monkeypatch):
+    """2026-12-02: after a restart the watchdog 'retried' a held paper exit five times (each a no-op hold) and raised
+    a critical 'needs a person' alert for MAR/MRNA/RBLX. While the mismatch stands, the watchdog stands down."""
+    eng = Engine(make_test_config())
+    await eng.start()
+    await attach_signal_layer(eng)
+    try:
+        mgr = eng.position_manager
+        pos = await _adopt(eng, "HOLDW", qty=10, stop=1.0)
+        p = mgr.get(pos["id"])
+        p.exits.append({"status": "REJECTED", "kind": "time", "error": "account type mismatch", "ts": 0})
+        monkeypatch.setattr(eng.orders, "account_mismatch",
+                            lambda _pid: "account type mismatch: a 'paper' book cannot route to an IBKR live account")
+        for _ in range(8):
+            await mgr._watch_position(p, now=mgr.now_ms(), excess=1.0, need=3, stale_ms=10_000)
+        assert (p.id, "exit") not in mgr._exit_retries
+        async with eng.sf() as s:
+            crit = (await s.execute(select(Event).where(Event.type == "ManagedPositionAttention"))).scalars().all()
+        assert not [e for e in crit if (e.payload or {}).get("stage") == "exit_watchdog"]
+    finally:
+        await eng.stop()
