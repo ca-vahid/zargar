@@ -4,7 +4,7 @@
 // commit log); every release bumps APP_VERSION here AND in package.json,
 // backend/zargar/__init__.py and backend/pyproject.toml.
 
-export const APP_VERSION = "0.9.67";
+export const APP_VERSION = "0.9.68";
 
 export type ChangeTag = "major" | "new" | "improved" | "fixed" | "security";
 
@@ -17,6 +17,9 @@ export interface Release {
 }
 
 export const CHANGELOG: Release[] = [
+  {version:"0.9.68",date:"2026-12-02",title:"Option chains load again",items:[
+    {tag:"fixed",text:"Option chains: CBOE moved its free delayed-quote feed and blocked plain requests (403), so chain reads failed and option tips could not be verified - the app now uses the new address"},
+  ]},
   {version:"0.9.67",date:"2026-11-20",title:"Standing orders after a restart",items:[
     {tag:"fixed",text:"Armed standing orders re-subscribe their symbol's prices after a restart (ANT read \"no quote yet\" until a manual check)"},
     {tag:"fixed",text:"Standing orders: the Delegate arming card's title and description no longer run together"},

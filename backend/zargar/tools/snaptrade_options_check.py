@@ -32,7 +32,7 @@ GREEN = "\033[1;32m✓\033[0m"
 RED = "\033[1;31m✗\033[0m"
 WARN = "\033[1;33m!\033[0m"
 
-CBOE_URL = "https://cdn.cboe.com/api/global/delayed_quotes/options/{symbol}.json"
+from zargar.options.chain import CBOE_URL, CBOE_HEADERS
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36")
 
@@ -44,7 +44,7 @@ def occ_padded(root: str, expiry: dt.date, right: str, strike: float) -> str:
 
 async def cheap_contract(underlying: str) -> dict | None:
     """Nearest weekly, first OTM call with a live ask — from CBOE's free delayed chain."""
-    async with httpx.AsyncClient(timeout=30, headers={"User-Agent": UA},
+    async with httpx.AsyncClient(timeout=30, headers={"User-Agent": UA, **CBOE_HEADERS},
                                  follow_redirects=True) as http:
         r = await http.get(CBOE_URL.format(symbol=underlying.upper()))
         if r.status_code != 200:

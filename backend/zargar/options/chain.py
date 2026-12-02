@@ -29,7 +29,10 @@ log = logging.getLogger("zargar.options.chain")
 
 TRADIER_PROD_BASE = "https://api.tradier.com/v1"
 TRADIER_SANDBOX_BASE = "https://sandbox.tradier.com/v1"
-CBOE_URL = "https://cdn.cboe.com/api/global/delayed_quotes/options/{symbol}.json"
+# 2026-12-02: cdn.cboe.com now 307-redirects to cdn-api.cboe.com, which answers 403 (an HTML block page) unless the
+# request carries a cboe.com Referer - every chain read failed (tip verification saw "option chain 403").
+CBOE_URL = "https://cdn-api.cboe.com/api/global/delayed_quotes/options/{symbol}.json"
+CBOE_HEADERS = {"Referer": "https://www.cboe.com/", "Origin": "https://www.cboe.com", "Accept": "application/json"}
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36")
 
@@ -86,7 +89,7 @@ class CboeClient:
     BACKGROUND = ("background",)
 
     def __init__(self, client: httpx.AsyncClient | None = None, *, cooldown_s: float | None = None) -> None:
-        self._http = client or httpx.AsyncClient(timeout=30, headers={"User-Agent": UA},
+        self._http = client or httpx.AsyncClient(timeout=30, headers={"User-Agent": UA, **CBOE_HEADERS},
                                                  follow_redirects=True)
         self._cache: dict[str, tuple[float, dict]] = {}
         self.cooldown_s = float(cooldown_s) if cooldown_s is not None else float(self.COOLDOWN_S)   # options.cboe_cooldown_seconds
