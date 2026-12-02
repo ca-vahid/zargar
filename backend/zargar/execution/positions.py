@@ -2268,7 +2268,10 @@ class PositionManager:
         # failed-exit watchdog
         last = p.exits[-1] if p.exits else None
         if last and last.get("status") in ("ERROR", "REJECTED", "REJECTED_RISK") \
-                and not getattr(adapter, "handles_exit_retries", False):
+                and not getattr(adapter, "handles_exit_retries", False)                 and not self._account_mismatch(p):
+            # 2026-12-02: a paper book's exit refused for an account-type mismatch is HELD (0.9.62) - each watchdog
+            # "retry" was a no-op hold, so after every restart the counter ran to 5 and raised a critical "needs a
+            # person" alert for MAR/MRNA/RBLX. The hold path owns that case (one warning per 6 h); the watchdog waits.
             key = (p.id, "exit")          # one counter per position: each retry mints a new order id
             ts0, attempts = self._exit_retries.get(key, (0.0, 0))
             if attempts < 5 and self._now() - ts0 >= 30.0:
@@ -2425,6 +2428,13 @@ class PositionManager:
 
     MISMATCH_ALERT_MS = 6 * 60 * 60 * 1000
 
+    def _account_mismatch(self, p):
+        check = getattr(getattr(self.engine, "orders", None), "account_mismatch", None)
+        try:
+            return check(p.portfolio_id) if callable(check) else None
+        except Exception:
+            return None
+
     async def _held_for_account_mismatch(self, p, *, kind: str, reason: str) -> bool:
         """2026-11-19 (user: "fix what is causing this"): while the gateway is logged into the OTHER account type (the
         live account during ANT week), every exit of a paper book is refused by the order guard - and before this the
@@ -2432,8 +2442,7 @@ class PositionManager:
         for each refusal. Now the exit is HELD before anything is touched: the position keeps its policy, its resting
         venue stop is not cancelled, one alert says why (at most every 6 h), and the next decision after the matching
         gateway is back exits as usual."""
-        check = getattr(getattr(self.engine, "orders", None), "account_mismatch", None)
-        why = check(p.portfolio_id) if callable(check) else None
+        why = self._account_mismatch(p)
         if not why:
             return False
         key = (p.id, "account_mismatch")
