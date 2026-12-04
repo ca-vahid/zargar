@@ -102,6 +102,35 @@ def build_technique_routes(app, eng, auth, config) -> None:
             raise HTTPException(status_code=404, detail="unknown position")
         return out
 
+    @app.post("/api/positions/managed/adopt", dependencies=[auth])
+    async def managed_adopt(body: dict):
+        """2026-12-03 (user: "set B" - a 12% trailing stop on ANT they already hold): put shares the account ALREADY
+        holds under managed exits. Shares only; the quantity may not exceed what the book holds, and a symbol that
+        already has a live managed position in that book is refused (one exit authority). Journaled like any
+        adoption (ManagedPositionAdopted); the manager rests its venue stop as usual."""
+        spec = dict(body or {})
+        pid_, sym = str(spec.get("portfolioId") or ""), str(spec.get("symbol") or "").upper()
+        legs = spec.get("legs") or []
+        if not pid_ or not sym or not legs:
+            raise HTTPException(status_code=400, detail="portfolioId, symbol and legs are required")
+        if any((l.get("secType") or "STK") != "STK" or str(l.get("symbol") or "").upper() != sym for l in legs):
+            raise HTTPException(status_code=400, detail="only share legs of the position's symbol can be adopted")
+        held = 0.0
+        with contextlib.suppress(Exception):
+            held = float(eng.positions.position_qty(pid_, sym) or 0)
+        want = sum(float(l.get("qty") or 0) for l in legs)
+        if want <= 0 or want > held + 1e-9:
+            raise HTTPException(status_code=400, detail=f"the book holds {held:g} {sym}; cannot adopt {want:g}")
+        for m in eng.position_manager.positions():
+            if m.get("portfolioId") == pid_ and str(m.get("symbol") or "").upper() == sym                     and m.get("status") in ("open", "attention", "closing", "opening"):
+                raise HTTPException(status_code=400, detail=f"{sym} is already managed in this book ({m.get('id')})")
+        spec["symbol"] = sym
+        spec.setdefault("techniqueId", "manual")
+        try:
+            return await eng.position_manager.adopt(spec)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     @app.post("/api/positions/managed/{pid}/release", dependencies=[auth])
     async def managed_release(pid: str, body: dict | None = None):
         """2026-11-19: hand a position back to the user - its venue stop is cancelled and no automatic exit fires
