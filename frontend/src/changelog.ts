@@ -4,7 +4,7 @@
 // commit log); every release bumps APP_VERSION here AND in package.json,
 // backend/zargar/__init__.py and backend/pyproject.toml.
 
-export const APP_VERSION = "0.9.70";
+export const APP_VERSION = "0.9.71";
 
 export type ChangeTag = "major" | "new" | "improved" | "fixed" | "security";
 
@@ -17,6 +17,9 @@ export interface Release {
 }
 
 export const CHANGELOG: Release[] = [
+  {version:"0.9.71",date:"2026-12-04",title:"Exits re-send after a slow stop cancel",items:[
+    {tag:"fixed",text:"Positions: a full exit that fired while the resting stop was still being cancelled no longer gets stuck - when the broker confirms the cancel, the sale is sent again for the shares nothing covers (ANT on Wealthsimple sold 0 of 22 until a manual close)"},
+  ]},
   {version:"0.9.70",date:"2026-12-03",title:"Put a holding under a trailing stop",items:[
     {tag:"new",text:"Positions: shares you already hold can be put under managed exits (for example a trailing stop) - never more than the account holds, one exit rule per symbol"},
   ]},

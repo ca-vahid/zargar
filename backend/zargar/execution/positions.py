@@ -1548,6 +1548,24 @@ class PositionManager:
 
     # ---------------------------------------------------------------- order updates
     @serialized_adapter
+    async def _resend_close_after_cancel(self, p: Managed, stop_id: str) -> None:
+        """2026-12-04 (ANT, Wealthsimple): a full close fired while the resting venue stop's cancel was still
+        unconfirmed - the close counted that stop as "already working" and sent 0 of 22; when the cancel confirmed a
+        moment later nothing re-sent the sell and the shares stayed held (closed by hand 38 s later). When a retired
+        stop dies UNFILLED under a position that is closing, the close is sent again for whatever no live exit
+        covers - the clamp in _close_leg still bounds it by the venue's working sells, so it can never oversell."""
+        if not p.open_legs or any(v == p.id for v in self._retired_stops.values()):
+            return                              # flat already, or another retired stop is still being cancelled
+        uncovered = any(abs(l.qty) - self._inflight_exit_qty(p, l.symbol) > 1e-9 for l in p.open_legs)
+        if not uncovered:
+            return
+        last = next((x for x in reversed(p.exits) if x.get("kind")), None)
+        kind = str((last or {}).get("kind") or "close")
+        self._log(p, "close_resend", f"stop {stop_id[:8]} cancel confirmed - re-sending the close for the uncovered qty")
+        await self.close(p.id, fraction=1.0, reason="re-sent after the venue stop's cancel confirmed",
+                         kind=kind if kind in ("stop", "trim", "close", "time", "event", "flatten") else "close",
+                         force_market=True)
+
     async def on_order_update(self, o: dict) -> None:
         idx = getattr(self, "_order_index", {})
         pid = idx.get(o.get("id"))
@@ -1577,6 +1595,8 @@ class PositionManager:
                     if status != "FILLED" and rec is None:
                         await self._ensure_venue_stop(p)
                         await self._persist(p)
+                if status != "FILLED" and rec is None and p.status == "closing":
+                    await self._resend_close_after_cancel(p, o["id"])
             if rec is None:
                 return
         if o["id"] == p.venue_stop_order_id and status in ("REJECTED", "REJECTED_RISK", "CANCELLED", "EXPIRED"):
