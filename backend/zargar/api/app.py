@@ -418,6 +418,11 @@ def create_app(config: AppConfig, engine: Engine | None = None) -> FastAPI:
             return {"ok": True, "subscriptions": 0}
         return {"ok": True, "subscriptions": await eng.push.unsubscribe_expo(token.strip())}
 
+    @app.get("/api/push/policy", dependencies=[auth])
+    async def push_policy():
+        """What reaches the phone (`mobile.push_scope`) and how many pushes were sent or kept quiet, by reason."""
+        return eng.push.policy()
+
     @app.post("/api/push/test", dependencies=[auth])
     async def push_test():
         if eng.push is None:

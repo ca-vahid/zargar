@@ -4,7 +4,7 @@
 // commit log); every release bumps APP_VERSION here AND in package.json,
 // backend/zargar/__init__.py and backend/pyproject.toml.
 
-export const APP_VERSION = "0.9.72";
+export const APP_VERSION = "0.9.73";
 
 export type ChangeTag = "major" | "new" | "improved" | "fixed" | "security";
 
@@ -17,6 +17,10 @@ export interface Release {
 }
 
 export const CHANGELOG: Release[] = [
+  {version:"0.9.73",date:"2026-12-06",title:"A quiet phone: notifications only for what needs you",items:[
+    {tag:"improved",text:"Phone and browser notifications now come only for what needs you or touches real money: Claude's questions, plans and cards waiting for you on a real or paper account, real-money fills, exits, refusals and failures, the kill switch, low memory, clock drift, and a lost IBKR link during market hours. Practice and research books, the morning report, feed notices and desk-health pages no longer buzz; they stay in Alerts. Setting mobile.push_scope = all brings everything back."},
+    {tag:"fixed",text:"The same notification is not sent twice within ten minutes."},
+  ]},
   {version:"0.9.72",date:"2026-12-06",title:"Buy on your price rules",items:[
     {tag:"new",text:"Standing orders: a buy can wait for price rules - buy while the day's move is within a band, wait when it is too far up or still falling, buy on a rebound off the day's low - inside a time window, and expire unbought if no rule is met"},
   ]},

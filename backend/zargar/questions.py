@@ -55,7 +55,7 @@ class QuestionService:
         if push is not None:
             with contextlib.suppress(Exception):
                 await push.send("Zargar needs your answer", text, url="/questions", tag=f"question-{row.id[:8]}",
-                                level="warning", channel="approvals")
+                                level="warning", channel="approvals", action=True)
         return self.to_dict(row)
 
     async def list(self, *, open_only: bool = False, limit: int = 50) -> list[dict]:
