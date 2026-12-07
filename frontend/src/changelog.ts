@@ -4,7 +4,7 @@
 // commit log); every release bumps APP_VERSION here AND in package.json,
 // backend/zargar/__init__.py and backend/pyproject.toml.
 
-export const APP_VERSION = "0.9.75";
+export const APP_VERSION = "0.9.76";
 
 export type ChangeTag = "major" | "new" | "improved" | "fixed" | "security";
 
@@ -17,6 +17,9 @@ export interface Release {
 }
 
 export const CHANGELOG: Release[] = [
+  {version:"0.9.76",date:"2026-12-07",title:"The pre-open feed check asks Alpaca itself",items:[
+    {tag:"fixed",text:"The 09:00 feed self-test fetched its test bars through the Yahoo fallback, so a Yahoo rate limit raised a false \"check the Alpaca subscription\" alarm (2026-12-07). It now makes one small request to Alpaca with the app's own keys, tries once more after 20 seconds, and names what it saw."},
+  ]},
   {version:"0.9.75",date:"2026-12-06",title:"Trade check before you buy",items:[
     {tag:"new",text:"Trade check: the odds of a buy before it goes in - the chance your stop is hit within the hold (full history and the last 60 days), the likely outcome, how the same entry did in the past, headlines and the next earnings date. A box on the Standing orders page checks any stock"},
     {tag:"new",text:"Every armed buy shows its trade check on the order card - information only, it never blocks or changes the order"},

@@ -27,6 +27,8 @@ import websockets
 
 from zoneinfo import ZoneInfo
 
+import httpx
+
 from ..domain import Bar, Quote, now_ms
 from .base import QuoteFeed
 
@@ -61,6 +63,28 @@ def _expect_traffic() -> bool:
     return now.weekday() < 5 and 4 * 60 <= now.hour * 60 + now.minute < 20 * 60
 
 WS_URL = "wss://stream.data.alpaca.markets/v2/{feed}"
+REST_URL = "https://data.alpaca.markets/v2"
+
+
+async def rest_probe(key_id: str, secret: str, *, symbol: str = "SPY", feed: str = "sip",
+                     transport: httpx.AsyncBaseTransport | None = None) -> tuple[bool, str]:
+    """Is ALPACA's own REST data usable with these keys? One tiny bars request, straight to Alpaca - never through
+    the Yahoo fallback (2026-12-07: the pre-open self-test fetched its bars through Yahoo, Yahoo was rate-limited,
+    and the alert told the user to check the Alpaca subscription). Returns (ok, what was seen)."""
+    if not key_id or not secret:
+        return False, "no Alpaca keys configured"
+    try:
+        async with httpx.AsyncClient(timeout=15, transport=transport) as http:
+            r = await http.get(f"{REST_URL}/stocks/{symbol}/bars",
+                               params={"timeframe": "1Min", "limit": 3, "feed": feed},
+                               headers={"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret})
+    except Exception as exc:
+        return False, f"Alpaca REST unreachable ({type(exc).__name__})"
+    if r.status_code in (401, 403):
+        return False, f"Alpaca REST refused the keys or the subscription (HTTP {r.status_code})"
+    if r.status_code != 200:
+        return False, f"Alpaca REST answered HTTP {r.status_code}"
+    return True, "ok"
 # SIP trade conditions that do not update the consolidated last price
 # (T/U extended-hours prints stay eligible so pre/post keeps a live tape)
 _NO_LAST_CONDS = frozenset(
