@@ -1,8 +1,10 @@
 """Standing orders (2026-11-14) - the user's own order plan, executed by the app after THEY arm it.
 
 The user says what they want ("sell my SPCX Monday", "buy ANT as soon as it lists with up to $8,000, take profit
-+10%, stop -10%"). Claude drafts it as a `draft` row; only the user arms it (POST /arm with the confirm phrase),
-and a live/paper book additionally needs `execution.standing_orders.allow_live` - Claude never flips either.
++10%, stop -10%"). Claude drafts it as a `draft` row; the user arms it (POST /arm with the confirm phrase) - or,
+while the user's time-boxed DELEGATION is active (2026-11-16), Claude arms it inside that delegation's accounts and
+money caps, which the app enforces. A live/paper book additionally needs `execution.standing_orders.allow_live`,
+which Claude never flips.
 
 Once armed the service, every `poll_seconds`:
 - waits for the trigger: `now` (regular session + a fresh two-sided quote), `at` (not before HH:MM ET) or
@@ -23,13 +25,14 @@ import contextlib
 import datetime as dt
 import logging
 import math
+import time
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
 from .. import events as ev
 from ..domain import new_id
-from ..models import Order, StandingOrder, utcnow
+from ..models import Order, StandingDelegation, StandingOrder, utcnow
 from ..risk import is_us_market_hours
 
 log = logging.getLogger(__name__)
@@ -45,6 +48,15 @@ _REFUSED = ("REJECTED", "REJECTED_RISK", "ERROR")
 def confirm_phrase(order_id: str) -> str:
     """Sent by the UI's confirm dialog after the user clicks Arm: deliberately not a default a script would send."""
     return f"ARM {order_id[:8]}"
+
+
+DELEGATE_PHRASE = "I DELEGATE ARMING"
+MAX_REPAIRS = 2          # corrected versions of one user-armed order Claude may arm on the user's original arm
+
+
+def delegated_phrase(delegation_id: str) -> str:
+    """The confirm an arm sends under the user's delegation; the app checks the window/accounts/caps behind it."""
+    return f"DELEGATED {delegation_id[:8]}"
 
 
 def today_et(now: dt.datetime | None = None) -> str:
@@ -92,11 +104,62 @@ def exit_policy(avg: float, take_profit_pct: float | None, stop_loss_pct: float 
     return pol
 
 
+WINDOW_OVER = "conditions window over"
+COND_DEFAULTS = {"notBefore": "09:45", "until": "15:30", "bandPct": 1.0, "maxUpPct": 1.0, "reboundPct": 2.0}
+
+
+def _hm(v: str) -> tuple[int, int]:
+    hh, mm = str(v).split(":")
+    return int(hh), int(mm)
+
+
+def normalize_conditions(c: dict) -> dict:
+    """2026-12-06 (user's buy rules): `bandPct` - buy while today's move from the previous close is within +-band;
+    `maxUpPct` - above +maxUp wait (too far up); below -band wait while it keeps falling, unless it has climbed
+    `reboundPct` off the session low (then buy); only between `notBefore` and `until` ET, else the order expires."""
+    out = dict(COND_DEFAULTS)
+    out.update({k: v for k, v in (c or {}).items() if k in COND_DEFAULTS and v is not None})
+    for k in ("bandPct", "maxUpPct", "reboundPct"):
+        out[k] = float(out[k])
+        if not 0 < out[k] < 50:
+            raise ValueError(f"conditions.{k} must be a percentage between 0 and 50")
+    if out["maxUpPct"] < out["bandPct"]:
+        raise ValueError("conditions.maxUpPct must be >= bandPct")
+    a, b = _hm(out["notBefore"]), _hm(out["until"])
+    if not ((9, 30) <= a < b <= (16, 0)):
+        raise ValueError("conditions window must lie inside 09:30-16:00 ET with notBefore < until")
+    return out
+
+
+def conditions_met(c: dict, q, now: dt.datetime) -> tuple[bool, str]:
+    """Pure: the user's price rules on a live quote (move vs the previous close, rebound off the session low)."""
+    c = {**COND_DEFAULTS, **(c or {})}
+    px = q.last or ((q.bid + q.ask) / 2 if q.bid and q.ask else None)
+    prev = getattr(q, "prev_close", None)
+    if not px or not prev:
+        return False, "no previous close / price yet"
+    move = (px / prev - 1.0) * 100.0
+    band, up, reb = float(c["bandPct"]), float(c["maxUpPct"]), float(c["reboundPct"])
+    if move > up:
+        return False, f"up {move:+.2f}% today (above +{up:g}%) - waiting"
+    if -band <= move <= band:
+        return True, f"within +-{band:g}% ({move:+.2f}%)"
+    if move > band:                                     # between band and maxUp
+        return False, f"up {move:+.2f}% (between +{band:g}% and +{up:g}%) - waiting"
+    low = getattr(q, "day_low", None) or px
+    rebound = (px / low - 1.0) * 100.0 if low else 0.0
+    if rebound >= reb:
+        return True, f"down {move:+.2f}% but up {rebound:.2f}% off the low {low:.2f} (>= {reb:g}%)"
+    return False, f"down {move:+.2f}%, only {rebound:.2f}% off the low - waiting"
+
+
 class StandingOrderService:
     def __init__(self, engine) -> None:
         self.engine = engine
         self._task = None
         self._alerted: set[str] = set()
+        self._refreshed_at: dict[str, float] = {}
+        self._watched: set[str] = set()
 
     # ------------------------------------------------------------------ settings
     def s(self, key: str, default):
@@ -117,19 +180,34 @@ class StandingOrderService:
             raise ValueError("side must be BUY or SELL")
         qty = spec.get("qty")
         budget = spec.get("budget")
-        if bool(qty) == bool(budget):
+        spend_all = bool(spec.get("spendAll"))
+        if spend_all and side != "BUY":
+            raise ValueError("spendAll is for buys")
+        if spend_all and qty:
+            raise ValueError("spendAll sizes from cash - give no qty (a budget, if any, is a ceiling)")
+        if not spend_all and bool(qty) == bool(budget):
             raise ValueError("give exactly one of qty or budget")
         if budget and side != "BUY":
             raise ValueError("budget is for buys; a sell takes qty")
         trigger = str(spec.get("trigger") or "now")
-        if trigger not in ("now", "at", "listing"):
-            raise ValueError("trigger must be now, at or listing")
+        if trigger not in ("now", "at", "listing", "conditions"):
+            raise ValueError("trigger must be now, at, listing or conditions")
+        conditions = None
+        if trigger == "conditions":
+            if side != "BUY":
+                raise ValueError("price conditions are for buys")
+            conditions = normalize_conditions(spec.get("conditions") or {})
         not_before = spec.get("notBefore")
         if trigger == "at":
             hh, mm = str(not_before or "").split(":")
             assert 0 <= int(hh) < 24 and 0 <= int(mm) < 60
         expires = str(spec.get("expiresOn") or today_et())
         dt.date.fromisoformat(expires)
+        starts = spec.get("startsOn") or None
+        if starts:
+            dt.date.fromisoformat(str(starts))
+            if str(starts) > expires:
+                raise ValueError("startsOn is after expiresOn")
         tp, sl = spec.get("takeProfitPct"), spec.get("stopLossPct")
         if side == "SELL" and (tp or sl):
             raise ValueError("take-profit / stop-loss apply to buys")
@@ -139,8 +217,10 @@ class StandingOrderService:
         row = StandingOrder(
             id=new_id(), plan_id=(spec.get("planId") or None), plan_name=(spec.get("planName") or None),
             portfolio_id=pid, symbol=str(spec.get("symbol") or "").strip().upper(), side=side,
-            qty=float(qty) if qty else None, budget=float(budget) if budget else None, trigger=trigger,
+            qty=float(qty) if qty else None, budget=float(budget) if budget else None, spend_all=spend_all,
+            trigger=trigger,
             not_before=not_before if trigger == "at" else None, expires_on=expires,
+            starts_on=str(starts) if starts else None, conditions=conditions,
             max_price=float(spec["maxPrice"]) if spec.get("maxPrice") else None,
             min_price=float(spec["minPrice"]) if spec.get("minPrice") else None,
             slippage_pct=float(spec.get("slippagePct", self.s("slippage_pct", 0.5))),
@@ -167,27 +247,269 @@ class StandingOrderService:
             row = await session.get(StandingOrder, oid)
         return self.to_dict(row) if row else None
 
-    async def arm(self, oid: str, confirm: str) -> dict:
+    # ------------------------------------------------------------------ delegation (2026-11-16)
+    async def create_delegation(self, spec: dict, confirm: str) -> dict:
+        """The user's go-ahead from the Standing orders page. `confirm` is the phrase the page asks them to type."""
+        if confirm.strip() != DELEGATE_PHRASE:
+            raise ValueError(f"type '{DELEGATE_PHRASE}' to delegate arming")
+        pids = [str(p) for p in (spec.get("portfolioIds") or []) if p]
+        if not pids:
+            raise ValueError("pick at least one account")
+        for p in pids:
+            if self.engine.positions.portfolio(p) is None:
+                raise ValueError(f"unknown portfolio {p}")
+        ends = dt.datetime.fromisoformat(str(spec.get("endsAt") or ""))
+        if ends.tzinfo is None:
+            ends = ends.replace(tzinfo=ET)
+        now = dt.datetime.now(dt.timezone.utc)
+        if ends <= now:
+            raise ValueError("the end must be in the future")
+        if ends - now > dt.timedelta(days=31):
+            raise ValueError("a delegation lasts at most 31 days")
+        per, total = float(spec.get("maxOrderNotional") or 0), float(spec.get("maxTotalNotional") or 0)
+        if per <= 0 or total <= 0 or per > total:
+            raise ValueError("set a per-order cap and a total cap (per-order <= total)")
+        row = StandingDelegation(id=new_id(), portfolio_ids=pids, starts_at=now, ends_at=ends,
+                                 max_order_notional=per, max_total_notional=total, note=(spec.get("note") or None))
+        async with self.engine.sf() as session:
+            session.add(row)
+            await session.commit()
+        await self._journal_delegation(row, "delegated")
+        return await self._delegation_dict(row)
+
+    async def revoke_delegation(self, did: str) -> dict:
+        async with self.engine.sf() as session:
+            row = await session.get(StandingDelegation, did)
+            if row is None:
+                raise ValueError("no such delegation")
+            if row.revoked_at is None:
+                row.revoked_at = utcnow()
+                await session.commit()
+        await self._journal_delegation(row, "revoked")
+        return await self._delegation_dict(row)
+
+    async def delegations(self, *, active_only: bool = False) -> list[dict]:
+        async with self.engine.sf() as session:
+            rows = (await session.execute(select(StandingDelegation)
+                                          .order_by(StandingDelegation.created_at.desc()).limit(20))).scalars().all()
+        out = [await self._delegation_dict(r) for r in rows]
+        return [d for d in out if d["active"]] if active_only else out
+
+    @staticmethod
+    def _active(d: StandingDelegation, now: dt.datetime | None = None) -> bool:
+        now = now or dt.datetime.now(dt.timezone.utc)
+        return d.revoked_at is None and d.starts_at <= now < d.ends_at
+
+    @staticmethod
+    def buy_notional(row: StandingOrder) -> float | None:
+        """The most a buy can spend: its budget, or qty x its max price. None = unbounded (no delegated arm)."""
+        if row.side != "BUY":
+            return 0.0
+        if row.budget:
+            return float(row.budget)
+        if row.qty and row.max_price:
+            return float(row.qty) * float(row.max_price)
+        return None
+
+    async def _committed(self, did: str) -> float:
+        """Buy money this delegation has armed: filled notional, plus the bound of what is still open."""
+        tag = f"claude:delegation:{did}"
+        async with self.engine.sf() as session:
+            rows = (await session.execute(select(StandingOrder).where(StandingOrder.armed_by == tag,
+                                                                      StandingOrder.side == "BUY"))).scalars().all()
+        total = 0.0
+        for r in rows:
+            filled = float(r.filled_qty or 0) * float(r.avg_fill_price or 0)
+            if r.status in OPEN:
+                total += max(filled, self.buy_notional(r) or 0.0)
+            else:
+                total += filled
+        return round(total, 2)
+
+    async def _delegation_dict(self, d: StandingDelegation) -> dict:
+        return {"id": d.id, "portfolioIds": list(d.portfolio_ids or []), "startsAt": d.starts_at.isoformat(),
+                "endsAt": d.ends_at.isoformat(), "maxOrderNotional": d.max_order_notional,
+                "maxTotalNotional": d.max_total_notional, "note": d.note, "active": self._active(d),
+                "revokedAt": d.revoked_at.isoformat() if d.revoked_at else None,
+                "committed": await self._committed(d.id), "confirm": delegated_phrase(d.id)}
+
+    async def _check_delegated(self, row: StandingOrder, confirm: str) -> str:
+        """The app's own gate on an arm made under delegation; returns the `armed_by` stamp or raises."""
+        did_prefix = confirm.strip()[len("DELEGATED "):].strip()
+        async with self.engine.sf() as session:
+            ds = (await session.execute(select(StandingDelegation))).scalars().all()
+        d = next((x for x in ds if x.id.startswith(did_prefix) and len(did_prefix) >= 8), None)
+        if d is None:
+            raise ValueError("no such delegation")
+        if not self._active(d):
+            raise ValueError("this delegation is not active (expired, revoked or not started)")
+        if row.portfolio_id not in (d.portfolio_ids or []):
+            raise ValueError("this account is not covered by the delegation")
+        if row.expires_on > d.ends_at.astimezone(ET).date().isoformat():
+            raise ValueError("the order outlives the delegation - shorten its expiry")
+        if row.side == "BUY":
+            cost = self.buy_notional(row)
+            if cost is None:
+                raise ValueError("a delegated buy needs a budget or a max price")
+            if cost > d.max_order_notional + 1e-6:
+                raise ValueError(f"this buy can spend {cost:,.2f}, over the per-order cap {d.max_order_notional:,.2f}")
+            used = await self._committed(d.id)
+            if used + cost > d.max_total_notional + 1e-6:
+                raise ValueError(f"over the delegation's total cap: {used:,.2f} used + {cost:,.2f} > "
+                                 f"{d.max_total_notional:,.2f}")
+        return f"claude:delegation:{d.id}"
+
+    async def _delegation_for(self, confirm: str) -> StandingDelegation | None:
+        prefix = confirm.strip()[len("DELEGATED "):].strip()
+        async with self.engine.sf() as session:
+            ds = (await session.execute(select(StandingDelegation))).scalars().all()
+        return next((x for x in ds if len(prefix) >= 8 and x.id.startswith(prefix)), None)
+
+    async def _journal_delegation(self, d: StandingDelegation, stage: str) -> None:
+        with contextlib.suppress(Exception):
+            await self.engine.journal.append(ev.STANDING_ORDER, {
+                "delegationId": d.id, "stage": stage, "portfolioIds": list(d.portfolio_ids or []),
+                "endsAt": d.ends_at.isoformat(), "maxOrderNotional": d.max_order_notional,
+                "maxTotalNotional": d.max_total_notional}, aggregate_type="standing_delegation", aggregate_id=d.id)
+
+    # ------------------------------------------------------------------ repairs (2026-11-16, user decision)
+    async def repair_plan(self, name: str, orders: list[dict]) -> dict:
+        """Corrected orders for user-armed orders that failed (wrong account, a listing the venue refuses, a cap
+        refusal). The USER's arm of the original carries over - the repair is armed at once, no second click
+        ("once you have a directive, the corrected plan should be auto armed"). The app bounds it: same side, same
+        broker connection, never more shares or a larger buy than the original, never past the original's expiry,
+        at most MAX_REPAIRS per original; a sell may change symbol only to one this same repair buys (a test round
+        trip). allow_live and every RiskGate check still apply. Each order names `repairOf` = the failed order."""
+        if not orders:
+            raise ValueError("a repair needs at least one order")
+        today = today_et()
+        checked: list[tuple[dict, StandingOrder, str]] = []
+        buys = {(str(o.get("portfolioId")), str(o.get("symbol") or "").upper()) for o in orders
+                if str(o.get("side") or "").upper() == "BUY"}
+        for spec in orders:
+            orig = await self._load(str(spec.get("repairOf") or ""))
+            if orig is None:
+                raise ValueError("each repair names repairOf = the failed standing order")
+            root = await self._root(orig)
+            if root.armed_at is None or not (root.armed_by == "user"
+                                             or (root.armed_by or "").startswith("claude:delegation:")):
+                raise ValueError("only an order the user armed (or a delegation armed) can be repaired")
+            if orig.status not in ("failed", "armed"):
+                raise ValueError(f"{orig.symbol} {orig.side} is {orig.status} - only a failed or waiting order is repaired")
+            if orig.expires_on < today:
+                raise ValueError(f"{orig.symbol} {orig.side} expired on {orig.expires_on} - a new plan needs the user")
+            if await self._repair_count(root.id) >= MAX_REPAIRS:
+                raise ValueError(f"{root.symbol} {root.side} was already repaired {MAX_REPAIRS} times - ask the user")
+            side = str(spec.get("side") or "").upper()
+            if side != orig.side:
+                raise ValueError("a repair keeps the original's side")
+            pid = str(spec.get("portfolioId") or "")
+            if pid != orig.portfolio_id and not await self._same_connection(pid, orig.portfolio_id):
+                raise ValueError("a repair stays at the same broker connection")
+            sym = str(spec.get("symbol") or "").strip().upper()
+            if spec.get("budget") and not orig.budget and not orig.max_price:
+                raise ValueError("the original had no money bound - a budget repair needs the user")
+            if side == "SELL" and sym != orig.symbol and (pid, sym) not in buys:
+                raise ValueError("a sell may change symbol only to one this repair also buys")
+            expires = str(spec.get("expiresOn") or orig.expires_on)
+            if expires > orig.expires_on:
+                raise ValueError("a repair never outlives the original")
+            if spec.get("qty") and orig.qty and float(spec["qty"]) > float(orig.qty):
+                raise ValueError("a repair never trades more shares than the original")
+            checked.append(({**spec, "symbol": sym, "expiresOn": expires}, orig, root.id))
+        # create, then bound the buys against the originals at their caps
+        made = await self.create_plan(name, [{k: v for k, v in s.items() if k != "repairOf"} for s, _, _ in checked])
+        try:
+            for row_d, (spec, orig, root_id) in zip(made["orders"], checked):
+                new = await self._load(row_d["id"])
+                if new.side == "BUY":
+                    cost, cap = self.buy_notional(new), self.buy_notional(orig)
+                    if cost is None:
+                        raise ValueError(f"the repair buy of {new.symbol} needs a max price or a budget")
+                    if cap is not None and cost > cap + 1e-6:
+                        raise ValueError(f"the repair buy of {new.symbol} can spend {cost:,.2f}, more than the "
+                                         f"original's {cap:,.2f}")
+                    if cap is None and new.symbol != orig.symbol:
+                        raise ValueError("the original buy had no price cap - a symbol change needs the user")
+                await self._update(new.id, repair_of=orig.id)
+        except Exception:
+            for o in made["orders"]:
+                with contextlib.suppress(Exception):
+                    await self.cancel(o["id"])
+            raise
+        armed = []
+        for row_d, (spec, orig, root_id) in zip(made["orders"], checked):
+            if orig.status == "armed":                          # the original stops waiting: the repair replaces it
+                with contextlib.suppress(Exception):
+                    await self._finish(orig, "cancelled", f"replaced by repair {row_d['id'][:8]}")
+            armed.append(await self.arm(row_d["id"], confirm_phrase(row_d["id"]), armed_by=f"claude:repair:{root_id}"))
+        return {"planId": made["planId"], "planName": name, "armed": armed}
+
+    async def _load(self, oid: str) -> StandingOrder | None:
+        if not oid:
+            return None
+        async with self.engine.sf() as session:
+            return await session.get(StandingOrder, oid)
+
+    async def _root(self, row: StandingOrder) -> StandingOrder:
+        seen = 0
+        while row.repair_of and seen < 10:
+            parent = await self._load(row.repair_of)
+            if parent is None:
+                break
+            row, seen = parent, seen + 1
+        return row
+
+    async def _repair_count(self, root_id: str) -> int:
+        async with self.engine.sf() as session:
+            rows = (await session.execute(select(StandingOrder).where(
+                StandingOrder.armed_by == f"claude:repair:{root_id}"))).scalars().all()
+        return len(rows)
+
+    async def _same_connection(self, a: str, b: str) -> bool:
+        from ..models import BrokerageAccount
+        async with self.engine.sf() as session:
+            rows = (await session.execute(select(BrokerageAccount).where(
+                BrokerageAccount.portfolio_id.in_([a, b])))).scalars().all()
+        conns = {r.portfolio_id: r.connection_id for r in rows}
+        return a in conns and b in conns and conns[a] == conns[b]
+
+    # ------------------------------------------------------------------ arming
+    async def arm(self, oid: str, confirm: str, *, armed_by: str | None = None) -> dict:
+        """`armed_by` is internal only (repairs): the routes never pass it."""
+        armed_by = armed_by or "user"
         async with self.engine.sf() as session:
             row = await session.get(StandingOrder, oid)
             if row is None:
                 raise ValueError("no such standing order")
             if row.status != "draft":
                 raise ValueError(f"only a draft can be armed (this one is {row.status})")
-            if confirm.strip() != confirm_phrase(row.id):
+            if confirm.strip().startswith("DELEGATED "):
+                armed_by = await self._check_delegated(row, confirm)
+            elif confirm.strip() != confirm_phrase(row.id):
                 raise ValueError(f"type '{confirm_phrase(row.id)}' to arm this order")
             if self._kind(row.portfolio_id) in ("live", "paper") and not bool(self.s("allow_live", False)):
                 raise ValueError("real-money standing orders are off: turn on Settings -> "
                                  "execution.standing_orders.allow_live first")
             if row.expires_on < today_et():
                 raise ValueError("this draft expired - change its date first")
-            row.status, row.armed_at, row.last_error = "armed", utcnow(), None
+            row.status, row.armed_at, row.last_error, row.armed_by = "armed", utcnow(), None, armed_by
             await session.commit()
         with contextlib.suppress(Exception):
             await self.engine.ensure_symbol(row.symbol)
-        await self._journal(row, "armed", {})
+        await self._journal(row, "armed", {"armedBy": armed_by})
+        if armed_by != "user":
+            cap = row.budget or (f"<= {row.max_price}" if row.max_price else "")
+            await self._push(f"Claude armed: {row.side} {row.symbol}",
+                             f"{row.side} {row.qty or ''} {row.symbol} {cap} on {self._name(row.portfolio_id)} "
+                             f"({'repair of your armed order' if armed_by.startswith('claude:repair:') else 'delegation'})"
+                             f" - {row.plan_name or row.note or ''}".strip(),
+                             key=f"delegated-arm:{row.id}")
         self.start()
         return self.to_dict(row)
+
+    def _name(self, pid: str) -> str:
+        return (self.engine.positions.portfolio(pid) or {}).get("name") or pid[:8]
 
     async def create_plan(self, name: str, orders: list[dict]) -> dict:
         """Several drafts that the user arms with ONE click (arm_plan). Validated all-or-nothing."""
@@ -203,11 +525,16 @@ class StandingOrderService:
                 with contextlib.suppress(Exception):
                     await self.cancel(m["id"])
             raise
+        # 2026-11-18: a plan that waits for the user's arm says so on their phone (the 11-16 corrected plans sat
+        # unarmed and expired because nobody saw them)
+        await self._push("A plan is waiting for your arm", f"{name} ({len(made)} order{'s' if len(made) != 1 else ''})",
+                         key=f"drafted:{plan_id}", level="warning")
         return {"planId": plan_id, "planName": name, "armConfirm": confirm_phrase(plan_id), "orders": made}
 
     async def arm_plan(self, plan_id: str, confirm: str) -> dict:
         """The user's one click: arms every draft of the plan, or none (each passes the same gates as arm())."""
-        if confirm.strip() != confirm_phrase(plan_id):
+        delegated = confirm.strip().startswith("DELEGATED ")
+        if not delegated and confirm.strip() != confirm_phrase(plan_id):
             raise ValueError("confirm phrase does not match this plan")
         async with self.engine.sf() as session:
             rows = (await session.execute(select(StandingOrder).where(StandingOrder.plan_id == plan_id))).scalars().all()
@@ -220,7 +547,15 @@ class StandingOrderService:
                                  "execution.standing_orders.allow_live first")
             if r.expires_on < today_et():
                 raise ValueError(f"{r.symbol} {r.side} expired - change its date first")
-        armed = [await self.arm(r.id, confirm_phrase(r.id)) for r in drafts]
+        if delegated:
+            # all or nothing: every buy of the plan must fit the caps TOGETHER before any order is armed
+            for r in drafts:
+                await self._check_delegated(r, confirm)
+            plan_cost = sum(self.buy_notional(r) or 0.0 for r in drafts)
+            d = await self._delegation_for(confirm)
+            if d is not None and (await self._committed(d.id)) + plan_cost > d.max_total_notional + 1e-6:
+                raise ValueError("this plan's buys together exceed the delegation's total cap")
+        armed = [await self.arm(r.id, confirm.strip() if delegated else confirm_phrase(r.id)) for r in drafts]
         return {"planId": plan_id, "armed": armed}
 
     async def disarm(self, oid: str) -> dict:
@@ -264,9 +599,19 @@ class StandingOrderService:
         limit, why = limit_for(row.side, q, row.slippage_pct, cap)
         if limit is None:
             return {"ok": False, "why": why}
-        qty = size_for(row, limit)
+        if row.spend_all:
+            qty, why = self._cash_qty(row, limit)
+            if qty is None:
+                return {"ok": False, "why": why}
+        else:
+            qty = size_for(row, limit)
         if qty < 1:
             return {"ok": False, "why": "nothing left to trade at this price"}
+        if row.side == "SELL":
+            held = self._held(row)
+            if held < 1:
+                return {"ok": False, "why": f"the book holds no {row.symbol} to sell"}
+            qty = min(qty, held)
         res = await self.engine.orders.place(self._intent(row, qty, limit, dry_run=True))
         risk = res.get("risk") or {}
         failed = [c for c in risk.get("checks", []) if not c.get("passed")]
@@ -300,6 +645,12 @@ class StandingOrderService:
         async with self.engine.sf() as session:
             rows = (await session.execute(select(StandingOrder).where(StandingOrder.status.in_(OPEN)))).scalars().all()
         for row in rows:
+            # 2026-11-19: a restart drops the feed's subscriptions and only arm() subscribed - ANT's buys read "no quote
+            # for ANT yet" after the 10:50 ET restart until a manual preflight re-subscribed. Once per process per symbol.
+            if row.symbol not in self._watched:
+                self._watched.add(row.symbol)
+                with contextlib.suppress(Exception):
+                    await self.engine.ensure_symbol(row.symbol)
             try:
                 await self._process(row, now)
             except Exception as exc:                            # noqa: BLE001
@@ -316,6 +667,10 @@ class StandingOrderService:
         if row.expires_on < now.date().isoformat():
             return await self._finish(row, "expired", "not triggered before it expired")
         fired, why = self._triggered(row, now)
+        if why == "quote is stale" and await self._refresh_quote(row.symbol):
+            fired, why = self._triggered(row, now)
+        if not fired and why.startswith(WINDOW_OVER):
+            return await self._finish(row, "expired", why)
         if not fired:
             await self._note_wait(row, why)
             return
@@ -327,21 +682,90 @@ class StandingOrderService:
         if self._kind(row.portfolio_id) in ("live", "paper") and not bool(self.s("allow_live", False)):
             await self._note_wait(row, "execution.standing_orders.allow_live is off")
             return
+        if row.spend_all and await self._plan_sells_pending(row):
+            await self._note_wait(row, "waiting for this plan's sells in the account to finish")
+            return
         q = self.engine.quotes.get(row.symbol)
         cap = row.max_price if row.side == "BUY" else row.min_price
         limit, why = limit_for(row.side, q, row.slippage_pct, cap)
         if limit is None:
             await self._note_wait(row, why)
             return
-        qty = size_for(row, limit)
+        if row.spend_all:
+            qty, why = self._cash_qty(row, limit)
+            if qty is None:
+                await self._note_wait(row, why)
+                return
+        else:
+            qty = size_for(row, limit)
         if qty < 1:
             return await self._finish(row, "done" if row.filled_qty else "failed",
-                                      "budget too small for one share" if not row.filled_qty else "complete")
+                                      ("not enough cash for one share" if row.spend_all else
+                                       "budget too small for one share") if not row.filled_qty else "complete")
+        if row.side == "SELL":
+            # 2026-11-16: a reduce-only SELL is checked by nobody against the shares held (RiskGate runs the
+            # safety-only list); an XIU.TO sell with no position reached IBKR three times. On a US name the venue
+            # would have opened a SHORT. A sell never exceeds what the book holds.
+            held = self._held(row)
+            if held < 1:
+                return await self._finish(row, "done" if row.filled_qty else "failed",
+                                          "complete" if row.filled_qty else f"the book holds no {row.symbol} to sell")
+            qty = min(qty, held)
         await self._place(row, qty, limit, q)
 
+    def _cash_qty(self, row: StandingOrder, limit: float) -> tuple[float | None, str]:
+        """2026-11-17 ("sell all of them, spend everything"): whole shares the book's cash buys NOW, in the stock's
+        currency at the live FX rate (never 1:1 - CAD read as USD would overspend by a third), less a reserve for the
+        broker's FX fee and price drift, capped by `budget` when one is set. (None, why) = wait."""
+        from ..fx import currency_for_symbol
+        pf = self.engine.positions.portfolio(row.portfolio_id) or {}
+        cash = float(pf.get("cash") or 0.0)
+        book_ccy = str(pf.get("baseCurrency") or "USD").upper()
+        sym_ccy = currency_for_symbol(row.symbol)
+        rate = 1.0 if book_ccy == sym_ccy else self.engine.positions.fx.rate(book_ccy, sym_ccy)
+        if rate is None:
+            return None, f"no live {book_ccy}->{sym_ccy} rate to size from cash"
+        reserve = max(0.0, float(self.s("spend_all_reserve_pct", 3.0))) / 100.0
+        money = cash * rate * (1.0 - reserve)
+        if row.budget:
+            spent = float(row.filled_qty or 0.0) * float(row.avg_fill_price or 0.0)
+            money = min(money, float(row.budget) - spent)
+        return float(max(0, math.floor(money / limit))) if limit > 0 else 0.0, ""
+
+    async def _plan_sells_pending(self, row: StandingOrder) -> bool:
+        """A spend-all buy waits for the SAME plan's sells in the same account: their proceeds are the money."""
+        if not row.plan_id:
+            return False
+        async with self.engine.sf() as session:
+            sells = (await session.execute(select(StandingOrder).where(
+                StandingOrder.plan_id == row.plan_id, StandingOrder.portfolio_id == row.portfolio_id,
+                StandingOrder.side == "SELL"))).scalars().all()
+        return any(s.status in ("draft", *OPEN) for s in sells)
+
+    def _held(self, row: StandingOrder) -> float:
+        """Whole shares of the symbol this book holds now (fractional remainders cannot be sold by a whole-share order)."""
+        try:
+            return float(math.floor(max(0.0, float(self.engine.positions.position_qty(row.portfolio_id, row.symbol,
+                                                                                       "STK") or 0.0)) + 1e-9))
+        except Exception:                                       # noqa: BLE001
+            return 0.0
+
     def _triggered(self, row: StandingOrder, now: dt.datetime) -> tuple[bool, str]:
+        if row.starts_on and now.date().isoformat() < row.starts_on:
+            return False, f"waiting for {row.starts_on}"
         if not is_us_market_hours(now):
             return False, "market closed"
+        if row.trigger == "conditions":
+            c = row.conditions or {}
+            if (now.hour, now.minute) < _hm(c.get("notBefore", "09:45")):
+                return False, f"waiting for {c.get('notBefore', '09:45')} ET"
+            if (now.hour, now.minute) >= _hm(c.get("until", "15:30")):
+                return False, f"{WINDOW_OVER} ({c.get('until', '15:30')} ET) - no condition met"
+        # the clock first: a quote refresh is only worth asking for once the order is due
+        if row.trigger == "at" and row.not_before:
+            hh, mm = (int(x) for x in row.not_before.split(":"))
+            if (now.hour, now.minute) < (hh, mm):
+                return False, f"waiting for {row.not_before} ET"
         q = self.engine.quotes.get(row.symbol)
         stale = float(self.engine.settings.get("risk.stale_quote_seconds", 10))
         if q is None:
@@ -350,13 +774,27 @@ class StandingOrderService:
             return False, "quote is stale"
         if not (q.bid and q.ask and q.ask >= q.bid):
             return False, "no two-sided quote yet"
-        if row.trigger == "at" and row.not_before:
-            hh, mm = (int(x) for x in row.not_before.split(":"))
-            if (now.hour, now.minute) < (hh, mm):
-                return False, f"waiting for {row.not_before} ET"
         if row.trigger == "listing" and not (q.volume and q.volume > 0 and q.last):
             return False, "waiting for the first regular-session prints"
+        if row.trigger == "conditions":
+            return conditions_met(row.conditions or {}, q, now)
         return True, ""
+
+    async def _refresh_quote(self, symbol: str) -> bool:
+        """2026-11-16: a due order on a symbol whose only source is the Yahoo poll (XIU.TO) saw a 20-40 s old quote
+        on most ticks and the 10 s freshness rule held it. Ask the feed for one fresh quote (at most every 5 s)."""
+        refresh = getattr(self.engine.feed, "refresh", None)
+        if refresh is None:
+            return False
+        last = self._refreshed_at.get(symbol, 0.0)
+        if time.monotonic() - last < 5.0:
+            return False
+        self._refreshed_at[symbol] = time.monotonic()
+        try:
+            return bool(await refresh(symbol))
+        except Exception:                                       # noqa: BLE001
+            log.warning("quote refresh failed for %s", symbol, exc_info=True)
+            return False
 
     # ------------------------------------------------------------------ placement (write-ahead)
     def _intent(self, row: StandingOrder, qty: float, limit: float, *, dry_run: bool = False):
@@ -533,7 +971,9 @@ class StandingOrderService:
                 "takeProfitPct": r.take_profit_pct, "stopLossPct": r.stop_loss_pct, "status": r.status,
                 "note": r.note, "lastError": r.last_error, "orderId": r.order_id, "orderIds": list(r.order_ids or []),
                 "attempts": list(r.attempts or []), "filledQty": r.filled_qty, "avgFillPrice": r.avg_fill_price,
-                "positionId": r.position_id, "armConfirm": confirm_phrase(r.id),
+                "positionId": r.position_id, "armConfirm": confirm_phrase(r.id), "armedBy": r.armed_by or "user",
+                "repairOf": r.repair_of, "spendAll": bool(r.spend_all), "startsOn": r.starts_on,
+                "conditions": r.conditions,
                 "armedAt": r.armed_at.isoformat() if r.armed_at else None,
                 "createdAt": r.created_at.isoformat() if r.created_at else None}
 

@@ -4,7 +4,7 @@
 // commit log); every release bumps APP_VERSION here AND in package.json,
 // backend/zargar/__init__.py and backend/pyproject.toml.
 
-export const APP_VERSION = "0.9.52";
+export const APP_VERSION = "0.9.72";
 
 export type ChangeTag = "major" | "new" | "improved" | "fixed" | "security";
 
@@ -17,6 +17,72 @@ export interface Release {
 }
 
 export const CHANGELOG: Release[] = [
+  {version:"0.9.72",date:"2026-12-06",title:"Buy on your price rules",items:[
+    {tag:"new",text:"Standing orders: a buy can wait for price rules - buy while the day's move is within a band, wait when it is too far up or still falling, buy on a rebound off the day's low - inside a time window, and expire unbought if no rule is met"},
+  ]},
+  {version:"0.9.71",date:"2026-12-04",title:"Exits re-send after a slow stop cancel",items:[
+    {tag:"fixed",text:"Positions: a full exit that fired while the resting stop was still being cancelled no longer gets stuck - when the broker confirms the cancel, the sale is sent again for the shares nothing covers (ANT on Wealthsimple sold 0 of 22 until a manual close)"},
+  ]},
+  {version:"0.9.70",date:"2026-12-03",title:"Put a holding under a trailing stop",items:[
+    {tag:"new",text:"Positions: shares you already hold can be put under managed exits (for example a trailing stop) - never more than the account holds, one exit rule per symbol"},
+  ]},
+  {version:"0.9.69",date:"2026-12-02",title:"No false 'needs a person' alerts after a restart",items:[
+    {tag:"fixed",text:"Positions: while the IB Gateway is on the other account type, the failed-exit watchdog no longer 'retries' a held paper exit five times and then raises a critical 'close it at the broker' alert - the hold's own 6-hourly notice covers it"},
+  ]},
+  {version:"0.9.68",date:"2026-12-02",title:"Option chains load again",items:[
+    {tag:"fixed",text:"Option chains: CBOE moved its free delayed-quote feed and blocked plain requests (403), so chain reads failed and option tips could not be verified - the app now uses the new address"},
+  ]},
+  {version:"0.9.67",date:"2026-11-20",title:"Standing orders after a restart",items:[
+    {tag:"fixed",text:"Armed standing orders re-subscribe their symbol's prices after a restart (ANT read \"no quote yet\" until a manual check)"},
+    {tag:"fixed",text:"Standing orders: the Delegate arming card's title and description no longer run together"},
+  ]},
+  {version:"0.9.66",date:"2026-11-20",title:"Exits wait for the broker connection",items:[
+    {tag:"fixed",text:"While a paper or live book's broker connection is down (IB Gateway logged out), its exits are held with one alert instead of being refused and alerted every few seconds; they run when the connection is back"},
+  ]},
+  {version:"0.9.65",date:"2026-11-19",title:"ANT-day fixes",items:[
+    {tag:"fixed",text:"A position is never judged on a price bar that closed before it was bought (a stale opening-spike bar sold a fresh ANT rebuy as a false take-profit)"},
+    {tag:"fixed",text:"A broker data outage (SnapTrade \"balance n/a\", no positions) no longer zeroes a book that holds shares; the sync is skipped and journaled"},
+    {tag:"improved",text:"A stuck closing position with no live exit order can be released back to you"},
+  ]},
+  {version:"0.9.64",date:"2026-11-19",title:"Hand a position back",items:[
+    {tag:"new",text:"A managed position can be released back to you: its broker stop is cancelled and no automatic exit fires again; the shares stay in the account"},
+  ]},
+  {version:"0.9.63",date:"2026-11-19",title:"Broker cash in another currency is converted, never added 1:1",items:[
+    {tag:"fixed",text:"After a restart the first Webull / Wealthsimple sync could add the US-dollar wallet to the Canadian one 1:1, so the account value and today's move read thousands off and the daily-loss limit paused two real books. Each wallet is now converted at the exchange rate; when no rate is known yet the previous cash stands until one arrives."},
+  ]},
+  {version:"0.9.62",date:"2026-11-19",title:"Exits wait for the right account",items:[
+    {tag:"fixed",text:"While IBKR is logged into the other account type (live vs paper), a managed position's exit is held - no refused orders, its resting stop left alone, one alert every 6 hours - and runs as soon as the matching gateway is back"},
+  ]},
+  {version:"0.9.61",date:"2026-11-18",title:"Quieter refused exits",items:[
+    {tag:"fixed",text:"A position whose exit was refused for an account-type mismatch (paper book while IBKR is on the live account) no longer re-fires its quote stop every 30 seconds; it waits 15 minutes. Other refusals still retry at once"},
+  ]},
+  {version:"0.9.60",date:"2026-11-18",title:"Questions for you, and a push when a plan waits for your arm",items:[
+    {tag:"new",text:"Questions inbox: when Claude needs a decision from you it is stored, pushed to your phone and shown on the phone's Home with its answer buttons (API /api/questions, tool zargar.tools.ask_user). An answer is words on the record; it never arms or moves anything by itself."},
+    {tag:"improved",text:"A standing plan drafted for your arm now sends a push, so a corrected plan cannot sit unseen until it expires."},
+  ]},
+  {version:"0.9.59",date:"2026-11-17",title:"Standing orders with a start date",items:[
+    {tag:"new",text:"Standing orders can carry a start date (startsOn): an order armed days ahead waits for that day"},
+    {tag:"fixed",text:"The standing-order API now passes spendAll through (it was dropped)"},
+  ]},
+  {version:"0.9.58",date:"2026-11-17",title:"Spend-all buys",items:[
+    {tag:"new",text:"Standing orders: a buy can spend all the account's cash at the moment it fires (converted at the live FX rate, 3% kept for fees), after the plan's sells in that account finish"},
+    {tag:"improved",text:"Risk: the per-position % cap can be set per account (risk.max_position_pct_by_portfolio)"},
+  ]},
+  {version:"0.9.57",date:"2026-11-17",title:"Corrected orders arm themselves",items:[
+    {tag:"new",text:"Standing orders: when an order you armed fails, Claude posts a corrected order that arms on your original arm (same side and broker, never larger or longer-lived, at most 2 per order) and you get a push - no second click"},
+  ]},
+  {version:"0.9.56",date:"2026-11-16",title:"Delegate arming to Claude",items:[
+    {tag:"new",text:"Standing orders: Delegate arming lets Claude arm orders for a window you choose (today, the week, a date), on the accounts you pick, inside a per-buy and total money cap the app enforces; every order Claude arms is marked and pushed to you, and Revoke stops it"},
+  ]},
+  {version:"0.9.55",date:"2026-11-16",title:"Standing sells never exceed what you hold",items:[
+    {tag:"security",text:"A standing SELL is capped at the whole shares the book holds and fails, without contacting the broker, when there are none (a sell could otherwise open a short)"},
+  ]},
+  {version:"0.9.54",date:"2026-11-16",title:"Standing orders on TSX symbols",items:[
+    {tag:"fixed",text:"A due standing order on a symbol only Yahoo quotes (XIU.TO) fetches one fresh quote instead of waiting on the slow sweep"},
+  ]},
+  {version:"0.9.53",date:"2026-11-16",title:"Fresher quotes for non-US symbols",items:[
+    {tag:"fixed",text:"Yahoo no longer re-polls symbols Alpaca already streams every cycle (context only, every 2 min): the constant rate limiting starved TSX names like XIU.TO of quotes"},
+  ]},
   {version:"0.9.52",date:"2026-11-14",title:"Standing orders polish",items:[
     {tag:"fixed",text:"Standing orders: the check / cancel links no longer break the row lines."},
   ]},

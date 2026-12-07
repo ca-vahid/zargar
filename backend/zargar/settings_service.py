@@ -53,6 +53,7 @@ DEFAULTS: dict[str, Any] = {
     # --- risk gate ---------------------------------------------------------
     "risk.max_position_notional": 1000.0,   # per symbol, $
     "risk.max_position_pct": 10.0,          # per symbol, % of equity
+    "risk.max_position_pct_by_portfolio": {},  # {portfolioId: pct} beats the global cap for that book (user-set)
     "risk.max_gross_exposure_pct": 100.0,
     "risk.price_collar_pct": 5.0,           # limit/market sanity vs last quote
     "risk.sim_require_cash": True,        # Practice (sim) buys must fit the cash on hand (2026-09-04: the book went to -$5k)
@@ -669,6 +670,7 @@ DEFAULTS: dict[str, Any] = {
     "sim.reg_fee_per_contract": 0.05,       # practice fills: regulatory/exchange fees per contract on top (OCC/ORF/FINRA ≈ $0.05)
     "sim.stock_commission": 0.0,            # practice fills: flat commission per share trade — Webull CA charges $0 (audited 2026-09-01)
     "quotes.yahoo_poll_seconds": 1.0,   # 1=frantic … 10=calm (see ui tick-speed select)
+    "quotes.yahoo_context_seconds": 120.0,  # 2026-11-16: an Alpaca-streamed symbol is polled on Yahoo (context only) at most this often
     # --- broker fee schedule (editable estimates; verify via order impact) ----
     "fees.webull_fx_pct": 1.5,          # Webull CA: rate + 1.5% markup on CAD<->USD
     "fees.wealthsimple_fx_pct": 1.5,    # WS: ~1.5% conversion on USD trades in CAD accts
@@ -865,6 +867,7 @@ DEFAULTS: dict[str, Any] = {
     "execution.standing_orders.fill_wait_seconds": 60.0,  # an unfilled limit is cancelled and re-priced after this
     "execution.standing_orders.max_attempts": 5,          # placements per order before it gives up
     "execution.standing_orders.slippage_pct": 0.5,        # default limit = ask x 1.005 / bid x 0.995
+    "execution.standing_orders.spend_all_reserve_pct": 3.0,  # spend-all buys keep this % of cash for FX fees + drift
     "ops.gc_freeze": True,                     # 2026-11-09: full GC + gc.freeze() after startup and nightly - session collections skip long-lived state (2.6 s loop stalls)
     "ops.gc_compact_at": "20:00",              # ET, every day: the nightly unfreeze -> collect -> freeze
     # W1.6 (2026-10-02): host clock vs an HTTP Date reference (HEAD) at startup + daily; journaled ClockSkew,

@@ -231,6 +231,7 @@ class PositionManager:
         self._orders_task: asyncio.Task | None = None
         self._order_index: dict[str, str] = {}
         self._breaches: dict[tuple[str, str], int] = {}
+        self._mismatch_alerted: dict[tuple[str, str], int] = {}
         self._roll_ticks: dict[str, int] = {}
         self._exit_retries: dict[tuple[str, str], tuple[float, int]] = {}
         self._last_decide: dict[str, int] = {}   # position id -> raw-bar ts last decided on
@@ -986,6 +987,9 @@ class PositionManager:
                 return
         if p.overnight != "venue_stop" or p.status not in ("open",):
             return
+        _check = getattr(getattr(self.engine, "orders", None), "account_mismatch", None)
+        if callable(_check) and _check(p.portfolio_id):
+            return      # 2026-11-19: the other account type's gateway is connected - leave the resting stop alone
         stk = [l for l in p.open_legs if l.sec_type == "STK" and l.qty > 0]
         if not stk:
             return
@@ -1277,6 +1281,8 @@ class PositionManager:
         # unless the sale is protective (stops always go - journaled + alerted)
         if await self._good_faith_defers(p, kind=kind, reason=reason):
             return p.to_dict()
+        if await self._held_for_account_mismatch(p, kind=kind, reason=reason):
+            return p.to_dict()
         if fraction >= 1.0 - 1e-9:
             p.status = "closing"
         real = self._real_book(p)
@@ -1347,6 +1353,32 @@ class PositionManager:
         return p.to_dict()
 
     @serialized_adapter
+    async def release(self, pid: str, *, reason: str = "released to the user") -> dict | None:
+        """2026-11-19 (user, holding ANT through the swings: "let's just keep it"): hand a position back to the user.
+        The resting venue stop is cancelled and the record leaves management (status `released`: never evaluated,
+        never restored) - no automatic exit of any kind fires afterwards. The shares stay in the account; selling is
+        the user's own order. A policy change cannot do this: it may only TIGHTEN a stop."""
+        p = self._pos.get(pid)
+        if p is None:
+            return None
+        if p.status not in ("open", "attention", "closing"):
+            raise ValueError(f"only an open position can be released (this one is {p.status})")
+        if p.status == "closing" and any(x.get("orderId") and x.get("status") not in self._EXIT_DEAD + ("FILLED",)
+                                         for x in p.exits):
+            raise ValueError("an exit order is still live - cancel it first")
+        stop_id, p.venue_stop_order_id = p.venue_stop_order_id, None
+        if stop_id:
+            self._retired_stops[stop_id] = p.id
+            with contextlib.suppress(Exception):
+                await self.engine.orders.cancel(stop_id)
+        p.status = "released"
+        self._breaches = {k: v for k, v in self._breaches.items() if k[0] != p.id}
+        self._log(p, "released", reason)
+        await self._journal(POSITION_POLICY, p, {"policy": p.policy, "released": True, "reason": reason,
+                                                 "cancelledVenueStop": stop_id})
+        await self._persist(p)
+        return p.to_dict()
+
     async def set_policy(self, pid: str, policy: dict) -> dict | None:
         p = self._pos.get(pid)
         if p is None:
@@ -1516,6 +1548,24 @@ class PositionManager:
 
     # ---------------------------------------------------------------- order updates
     @serialized_adapter
+    async def _resend_close_after_cancel(self, p: Managed, stop_id: str) -> None:
+        """2026-12-04 (ANT, Wealthsimple): a full close fired while the resting venue stop's cancel was still
+        unconfirmed - the close counted that stop as "already working" and sent 0 of 22; when the cancel confirmed a
+        moment later nothing re-sent the sell and the shares stayed held (closed by hand 38 s later). When a retired
+        stop dies UNFILLED under a position that is closing, the close is sent again for whatever no live exit
+        covers - the clamp in _close_leg still bounds it by the venue's working sells, so it can never oversell."""
+        if not p.open_legs or any(v == p.id for v in self._retired_stops.values()):
+            return                              # flat already, or another retired stop is still being cancelled
+        uncovered = any(abs(l.qty) - self._inflight_exit_qty(p, l.symbol) > 1e-9 for l in p.open_legs)
+        if not uncovered:
+            return
+        last = next((x for x in reversed(p.exits) if x.get("kind")), None)
+        kind = str((last or {}).get("kind") or "close")
+        self._log(p, "close_resend", f"stop {stop_id[:8]} cancel confirmed - re-sending the close for the uncovered qty")
+        await self.close(p.id, fraction=1.0, reason="re-sent after the venue stop's cancel confirmed",
+                         kind=kind if kind in ("stop", "trim", "close", "time", "event", "flatten") else "close",
+                         force_market=True)
+
     async def on_order_update(self, o: dict) -> None:
         idx = getattr(self, "_order_index", {})
         pid = idx.get(o.get("id"))
@@ -1545,6 +1595,8 @@ class PositionManager:
                     if status != "FILLED" and rec is None:
                         await self._ensure_venue_stop(p)
                         await self._persist(p)
+                if status != "FILLED" and rec is None and p.status == "closing":
+                    await self._resend_close_after_cancel(p, o["id"])
             if rec is None:
                 return
         if o["id"] == p.venue_stop_order_id and status in ("REJECTED", "REJECTED_RISK", "CANCELLED", "EXPIRED"):
@@ -1770,7 +1822,8 @@ class PositionManager:
             # 2026-10-05 (generic): the DAILY decision is judged on the session's own bar - open of its first 5m bar,
             # the session's high/low, the closing minute's close - not on the last 5m bar alone (a daily ladder rung
             # touched at 11:00 was invisible to a 15:55 5m bar)
-            today = [b for b in tf_bars if session_date(b.ts) == day]
+            today = [b for b in tf_bars if session_date(b.ts) == day
+                     and not (p.opened_ms and session_date(p.opened_ms) == day and b.ts + 300_000 <= p.opened_ms)]
             if today:
                 tfbar = Bar(symbol=p.symbol, tf="1d", ts=today[0].ts, open=today[0].open,
                             high=max([b.high for b in today] + [bar.high]), low=min([b.low for b in today] + [bar.low]),
@@ -1782,6 +1835,14 @@ class PositionManager:
             tfbar = tf_bars[-1] if tf_bars else bar
         if p.last_tf_bar_ts is not None and tfbar.ts <= p.last_tf_bar_ts:
             tfbar = bar                                  # fall back to the raw bar (tests feed those directly)
+        entered_today = bool(p.opened_ms) and session_date(p.opened_ms) == day
+        if entered_today and tf != "1d" and tfbar.ts + step * 60_000 <= p.opened_ms:
+            # 2026-11-19: after a restart the newest COMPLETED tf bar was the ANT opening spike from BEFORE the
+            # position existed (high 113 vs entry 99.77) - "TP1 reached" sold 20 shares at market at 98.56. A bar
+            # that closed before the entry says nothing about this position: judge the raw bar instead.
+            tfbar = bar
+        if entered_today and bar.ts + 60_000 <= p.opened_ms:
+            return                                       # a minute that closed before the entry
         p.last_tf_bar_ts = max(p.last_tf_bar_ts or 0, tfbar.ts)
         # a re-delivered closing minute (the ~5s exchange-corrected bar, or any
         # duplicate on the bus) must not re-run the policy: the first decision's
@@ -2227,7 +2288,10 @@ class PositionManager:
         # failed-exit watchdog
         last = p.exits[-1] if p.exits else None
         if last and last.get("status") in ("ERROR", "REJECTED", "REJECTED_RISK") \
-                and not getattr(adapter, "handles_exit_retries", False):
+                and not getattr(adapter, "handles_exit_retries", False)                 and not self._account_mismatch(p):
+            # 2026-12-02: a paper book's exit refused for an account-type mismatch is HELD (0.9.62) - each watchdog
+            # "retry" was a no-op hold, so after every restart the counter ran to 5 and raised a critical "needs a
+            # person" alert for MAR/MRNA/RBLX. The hold path owns that case (one warning per 6 h); the watchdog waits.
             key = (p.id, "exit")          # one counter per position: each retry mints a new order id
             ts0, attempts = self._exit_retries.get(key, (0.0, 0))
             if attempts < 5 and self._now() - ts0 >= 30.0:
@@ -2373,12 +2437,54 @@ class PositionManager:
                 self._breaches[k] = n
                 if n >= need:
                     self._breaches.pop(k, None)
+                    if self._blocked_by_account_mismatch(p, now):
+                        return
                     self._log(p, "quote_stop", f"underlying {q.last} decisively through the stop {stop:.4f}")
                     await self.close(p.id, fraction=1.0, kind="stop", force_market=True,
                                      reason=f"intra-bar quote breach ({q.last} vs stop {stop:.4f})")
                 return
             self._breaches.pop((p.id, "quote"), None)
 
+
+    MISMATCH_ALERT_MS = 6 * 60 * 60 * 1000
+
+    def _account_mismatch(self, p):
+        check = getattr(getattr(self.engine, "orders", None), "account_mismatch", None)
+        try:
+            return check(p.portfolio_id) if callable(check) else None
+        except Exception:
+            return None
+
+    async def _held_for_account_mismatch(self, p, *, kind: str, reason: str) -> bool:
+        """2026-11-19 (user: "fix what is causing this"): while the gateway is logged into the OTHER account type (the
+        live account during ANT week), every exit of a paper book is refused by the order guard - and before this the
+        manager kept trying (and cancelled its own copy of the resting venue stop on the way), pushing the user's phone
+        for each refusal. Now the exit is HELD before anything is touched: the position keeps its policy, its resting
+        venue stop is not cancelled, one alert says why (at most every 6 h), and the next decision after the matching
+        gateway is back exits as usual."""
+        why = self._account_mismatch(p)
+        if not why:
+            return False
+        key = (p.id, "account_mismatch")
+        now = self.now_ms()
+        if now - self._mismatch_alerted.get(key, 0) >= self.MISMATCH_ALERT_MS:
+            self._mismatch_alerted[key] = now
+            await self._alert(p, f"{kind} exit on {p.symbol} held ({reason}): {why} - it runs when the matching "
+                                 f"gateway is connected", stage="exit_held", level="warning")
+        return True
+
+    MISMATCH_BACKOFF_MS = 15 * 60 * 1000
+
+    @staticmethod
+    def _blocked_by_account_mismatch(p, now: int) -> bool:
+        """2026-11-18: a paper book's MRNA quote brake re-fired every ~30 s all morning (34 refusals in 15 min) while
+        the gateway is logged into the LIVE account - the order guard refuses every one ("account type mismatch").
+        That refusal cannot clear until the gateway changes, so the quote brake stands down for 15 minutes after it.
+        ONLY that reason: any other refusal (a stale quote, a venue reject) still re-fires on the next breach."""
+        last = p.exits[-1] if p.exits else None
+        return bool(last and last.get("status") in ("REJECTED", "REJECTED_RISK")
+                    and "account type mismatch" in str(last.get("error") or "")
+                    and now - int(last.get("ts") or 0) < PositionManager.MISMATCH_BACKOFF_MS)
 
     # ---------------------------------------------------------------- reconciliation
     async def reconcile(self) -> dict:

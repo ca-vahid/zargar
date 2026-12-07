@@ -25,6 +25,10 @@ class StandingOrderSpec(BaseModel):
     takeProfitPct: Optional[float] = None
     stopLossPct: Optional[float] = None
     note: Optional[str] = None
+    repairOf: Optional[str] = None
+    spendAll: Optional[bool] = None
+    startsOn: Optional[str] = None
+    conditions: Optional[dict] = None
 
 
 class PlanSpec(BaseModel):
@@ -33,6 +37,15 @@ class PlanSpec(BaseModel):
 
 
 class ArmBody(BaseModel):
+    confirm: str
+
+
+class DelegationSpec(BaseModel):
+    portfolioIds: list[str]
+    endsAt: str
+    maxOrderNotional: float
+    maxTotalNotional: float
+    note: Optional[str] = None
     confirm: str
 
 
@@ -52,7 +65,23 @@ def build_standing_routes(app, eng, auth, config) -> None:
     @app.get("/api/standing", dependencies=[auth])
     async def standing_list(open_only: bool = False):
         return {"orders": await _svc(eng).list(include_closed=not open_only),
-                "allowLive": bool(eng.settings.get("execution.standing_orders.allow_live", False))}
+                "allowLive": bool(eng.settings.get("execution.standing_orders.allow_live", False)),
+                "delegations": await _svc(eng).delegations()}
+
+    # 2026-11-16: the user's time-boxed go-ahead for Claude to arm plans (created from the Standing orders page)
+    @app.post("/api/standing/delegations", dependencies=[auth])
+    async def standing_delegate(body: DelegationSpec):
+        try:
+            return await _svc(eng).create_delegation(body.model_dump(), body.confirm)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/standing/delegations/{did}/revoke", dependencies=[auth])
+    async def standing_revoke(did: str):
+        try:
+            return await _svc(eng).revoke_delegation(did)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/standing", dependencies=[auth])
     async def standing_create(body: StandingOrderSpec):
@@ -65,6 +94,14 @@ def build_standing_routes(app, eng, auth, config) -> None:
     async def standing_plan(body: PlanSpec):
         try:
             return await _svc(eng).create_plan(body.name, [_spec(o) for o in body.orders])
+        except (ValueError, AssertionError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    # 2026-11-16: corrected orders for failed user-armed ones - armed at once on the user's original arm, bounded
+    @app.post("/api/standing/repair", dependencies=[auth])
+    async def standing_repair(body: PlanSpec):
+        try:
+            return await _svc(eng).repair_plan(body.name, [_spec(o) for o in body.orders])
         except (ValueError, AssertionError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 

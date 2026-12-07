@@ -1571,9 +1571,12 @@ class StandingOrder(Base):
     side: Mapped[str] = mapped_column(String(4))                                  # BUY | SELL
     qty: Mapped[float | None] = mapped_column(Float)                              # exact quantity, or ...
     budget: Mapped[float | None] = mapped_column(Float)                           # ... spend up to this (buy only)
-    trigger: Mapped[str] = mapped_column(String(12), default="now")               # now | at | listing
+    spend_all: Mapped[bool] = mapped_column(Boolean, default=False)               # buy: size from the book's cash at fire time
+    trigger: Mapped[str] = mapped_column(String(12), default="now")               # now | at | listing | conditions
     not_before: Mapped[str | None] = mapped_column(String(5))                     # "HH:MM" ET (trigger=at)
     expires_on: Mapped[str] = mapped_column(String(10), index=True)               # ET date; unfilled after it = expired
+    starts_on: Mapped[str | None] = mapped_column(String(10))                     # ET date; nothing fires before it
+    conditions: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)   # trigger=conditions: price rules (2026-12-06)
     max_price: Mapped[float | None] = mapped_column(Float)                        # buy cap: never pay above
     min_price: Mapped[float | None] = mapped_column(Float)                        # sell floor: never sell below
     slippage_pct: Mapped[float] = mapped_column(Float, default=0.5)               # limit = ask(1+s) / bid(1-s)
@@ -1588,7 +1591,47 @@ class StandingOrder(Base):
     filled_qty: Mapped[float] = mapped_column(Float, default=0.0)
     avg_fill_price: Mapped[float | None] = mapped_column(Float)
     position_id: Mapped[str | None] = mapped_column(String(64))
+    armed_by: Mapped[str] = mapped_column(String(80), default="user")            # user | claude:delegation:<id> | claude:repair:<id>
+    repair_of: Mapped[str | None] = mapped_column(String(64), index=True)        # the failed order this one repairs
     armed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     working_since: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class DeskQuestion(Base):
+    """A question for the user (2026-11-18): asked by Claude or a desk job, pushed to the phone and answered there
+    with one tap. The answer is words on the record; it never arms, approves or moves anything by itself."""
+    __tablename__ = "desk_questions"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    text: Mapped[str] = mapped_column(Text)
+    detail: Mapped[str | None] = mapped_column(Text)
+    options: Mapped[list] = mapped_column(JSONVariant, default=list)            # suggested answers (0-4)
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)  # open | answered | cancelled
+    asked_by: Mapped[str] = mapped_column(String(40), default="claude")
+    url: Mapped[str | None] = mapped_column(String(200))                          # the web path it is about
+    answer: Mapped[str | None] = mapped_column(Text)
+    answered_via: Mapped[str | None] = mapped_column(String(20))
+    answered_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class StandingDelegation(Base):
+    """The user's time-boxed go-ahead (2026-11-16): "you're free to arm, take care of the rest for today / this
+    week". Created only by the user from the Standing orders page. While it is active Claude may arm standing
+    plans itself (the user's chat plans, repairs of them, Scout ideas) - the APP enforces the window, the accounts
+    and the money caps on every such arm, stamps `armed_by`, and pushes the user. It never touches allow_live, risk
+    caps, the kill switch, cash/FX or account links. Revoked = no new delegated arms (working orders carry on)."""
+    __tablename__ = "standing_delegations"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    portfolio_ids: Mapped[list] = mapped_column(JSONVariant, default=list)       # the accounts it covers
+    starts_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    ends_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), index=True)
+    max_order_notional: Mapped[float] = mapped_column(Float)                       # one buy, at its cap price
+    max_total_notional: Mapped[float] = mapped_column(Float)                       # all delegated buys in the window
+    note: Mapped[str | None] = mapped_column(Text)
+    revoked_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
