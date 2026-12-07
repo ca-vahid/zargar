@@ -683,7 +683,8 @@ class PositionManager:
         await self._journal(POSITION_ATTENTION, p, {"error": text, "level": level, "stage": stage})
         with contextlib.suppress(Exception):
             self.engine.bus.publish(topics.TECHNIQUE, {"kind": "alert", "level": level,
-                                                       "text": f"{p.symbol} position: {text}"})
+                                                       "text": f"{p.symbol} position: {text}",
+                                                       "portfolioId": p.portfolio_id})
         tg = getattr(self.engine, "telegram", None)
         if tg is not None:
             with contextlib.suppress(Exception):

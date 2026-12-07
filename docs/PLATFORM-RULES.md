@@ -3069,3 +3069,13 @@ rate (live, else the last one up to 4 days old); with no rate at all the book's 
 back to the last rate up to 4 days old before its 1:1 last resort. Test:
 `tests/test_snaptrade_sync.py::test_a_usd_wallet_is_never_added_one_to_one_without_a_rate`.
 - **2026-11-19 - ANT-day fixes (0.9.65).** (1) The position manager never judges a position on a tf bar (or minute) that closed before its entry on the entry's own session (`entered_today` guard; a stale opening-spike 5m bar after a restart read as TP1 and sold a fresh rebuy at market). (2) SnapTrade sync: no balances + null broker total = cash UNKNOWN (never 0); a failed positions fetch returns None; an empty answer for a book that holds shares skips the pass (`SnapTradeSyncSkipped`) - a 13:31 ET outage had zeroed 22 ANT and tripped a -100% halt. (3) `release()` accepts a closing record with no live exit order.
+
+### 2026-12-06 - a push is for what needs the user or touches real money (v0.9.73)
+User: "the mobile app is too noisy ... i just want items that require my attention (live stuff) not practice things".
+Every push goes through `push.push_verdict` (`mobile.push_scope`, default `attention`): sent = a question, an action
+waiting on a real or paper book (`action=True`), any event on a `live` book, and the system tags that stop trading
+(halt, host-memory, clock-skew, incident*, ibkr-link LOST on a weekday 04:00-20:00 ET). Silent = sim/shadow books,
+non-action events on the paper book, desk-morning, tip-intake-stall, cartel-prep-disabled, book-less alerts below
+critical, and a verbatim repeat within 10 minutes. New push callers MUST pass `portfolio_id` (and `action=True` when
+the user has to do something) - a push with neither is judged on its tag and level alone. Counts by reason:
+`GET /api/push/policy`. Telegram and the in-app Alerts feed are unchanged.

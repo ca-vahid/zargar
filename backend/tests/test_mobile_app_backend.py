@@ -12,7 +12,7 @@ from zargar.api.app import create_app
 from zargar.auth import AuthService, client_class
 from zargar.engine import Engine
 from zargar.models import Portfolio
-from zargar.push import channel_for, valid_expo_token
+from zargar.push import channel_for, push_verdict, valid_expo_token
 
 from .conftest import make_test_config, wait_for
 
@@ -107,6 +107,7 @@ async def test_expo_register_dedupe_delete_and_validation(app_client):
 async def test_send_reaches_expo_without_web_push(engine, monkeypatch):
     """Zero web subscriptions AND no pywebpush: the Expo token is still sent."""
     monkeypatch.setattr(push_mod, "HAVE_PUSH", False)
+    await engine.settings.set("mobile.push_scope", "all")
     svc = engine.push
     await svc.subscribe_expo(TOKEN_A, "Pixel")
     assert svc.subscriptions() == []
@@ -124,12 +125,13 @@ async def test_send_reaches_expo_without_web_push(engine, monkeypatch):
     await svc.send("Zargar alert", "stale bars", tag="alert-r1", level="warning")
     await svc.send("AAPL exit FAILED", "x", tag="armed-r1", level="critical")
     await svc.send("Morning", "report", tag="desk-morning", channel="critical")
-    await svc.send("Morning", "report", tag="desk-morning", channel="nope")
+    await svc.send("Morning", "report 2", tag="desk-morning", channel="nope")   # a verbatim repeat within 10 min is dropped
     assert [m["channelId"] for m in stub.messages[1:]] == ["approvals", "alerts", "trades", "critical", "alerts"]
 
 
 async def test_bus_taps_push_to_expo_with_the_right_channel(engine):
     """The engine's own triggers (proposal waiting, halt, technique alert) fan out to Expo."""
+    await engine.settings.set("mobile.push_scope", "all")
     svc = engine.push
     await svc.subscribe_expo(TOKEN_A)
     stub = ExpoStub(svc)
@@ -143,6 +145,57 @@ async def test_bus_taps_push_to_expo_with_the_right_channel(engine):
     assert by_tag["proposal-p1"]["channelId"] == "approvals" and by_tag["proposal-p1"]["data"]["url"] == "/inbox"
     assert by_tag["alert-r1"]["channelId"] == "alerts" and by_tag["alert-r1"]["data"]["url"] == "/armed/r1"
     assert by_tag["halt"]["channelId"] == "critical" and by_tag["halt"]["body"] == "test halt"
+
+
+def test_only_what_needs_the_user_or_touches_real_money_is_worth_a_buzz():
+    """2026-12-06 (user: "too noisy - only items that require my attention (live stuff), not practice things")."""
+    def v(**k):
+        base = dict(tag=None, level="info", book_kind=None, action=False)
+        return push_verdict("attention", **{**base, **k})[0]
+    # practice and research books never buzz, whatever happened there
+    for kind in ("sim", "shadow"):
+        assert not v(tag="armed-r1", book_kind=kind)
+        assert not v(tag="armed-r1", level="critical", book_kind=kind)
+        assert not v(tag="card-1", book_kind=kind, action=True)
+    # real money: every event; the paper account: only what waits for the user
+    assert v(tag="armed-r1", book_kind="live") and v(tag="standing", book_kind="live")
+    assert v(tag="proposal-1", book_kind="paper", action=True) and not v(tag="armed-r1", book_kind="paper")
+    # the user's own answer is always wanted
+    assert v(tag="question-ab12cd34") and v(tag="standing", level="warning", action=True)
+    # system: what stops trading, yes; reports and desk health, no
+    assert v(tag="halt", level="critical") and v(tag="host-memory") and v(tag="clock-skew", level="critical")
+    assert not v(tag="desk-morning") and not v(tag="tip-intake-stall", level="critical")
+    assert not v(tag="cartel-prep-disabled") and not v(tag="alert-None", level="warning")
+    assert v(tag="alert-None", level="critical")
+    # the IBKR link: lost while markets trade, not the nightly reset or the "restored" note
+    tue_noon = dt.datetime(2026, 12, 8, 12, 0, tzinfo=push_mod.ET)
+    tue_night = dt.datetime(2026, 12, 8, 23, 45, tzinfo=push_mod.ET)
+    sat = dt.datetime(2026, 12, 5, 12, 0, tzinfo=push_mod.ET)
+    lost = dict(tag="ibkr-link", level="critical", book_kind=None, action=False)
+    assert push_verdict("attention", **lost, now_et=tue_noon)[0]
+    assert not push_verdict("attention", **lost, now_et=tue_night)[0] and not push_verdict("attention", **lost, now_et=sat)[0]
+    assert not push_verdict("attention", **{**lost, "level": "info"}, now_et=tue_noon)[0]
+    # "all" restores every push
+    assert push_verdict("all", tag="desk-morning", level="info", book_kind="sim", action=False)[0]
+
+
+async def test_the_default_scope_keeps_practice_quiet_and_counts_it(engine):
+    svc = engine.push
+    await svc.subscribe_expo(TOKEN_A)
+    stub = ExpoStub(svc)
+    sim = next(p["id"] for p in engine.positions.portfolios() if p["kind"] == "sim")
+    assert await svc.send("AAPL fired", "bounce", tag="armed-r1", portfolio_id=sim) == 0
+    assert await svc.send("Zargar morning", "report", tag="desk-morning") == 0
+    assert await svc.send("Tips card needs you", "AAPL", tag="card-1", portfolio_id=sim, action=True) == 0
+    assert stub.messages == []
+    assert await svc.send("Zargar needs your answer", "Convert or skip?", tag="question-1", action=True) == 1
+    assert await svc.send("Zargar needs your answer", "Convert or skip?", tag="question-1", action=True) == 0   # repeat
+    assert await svc.send("Kill switch engaged", "x", tag="halt", level="critical") == 1
+    assert [m["title"] for m in stub.messages] == ["Zargar needs your answer", "Kill switch engaged"]
+    st = svc.policy()
+    assert st["scope"] == "attention"
+    assert st["stats"] == {"quiet:desk-report": 1, "quiet:practice-book": 2, "quiet:repeat": 1,
+                           "sent:question": 1, "sent:system": 1}
 
 
 async def test_device_not_registered_prunes_and_other_errors_do_not(engine):
