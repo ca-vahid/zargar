@@ -1577,6 +1577,7 @@ class StandingOrder(Base):
     expires_on: Mapped[str] = mapped_column(String(10), index=True)               # ET date; unfilled after it = expired
     starts_on: Mapped[str | None] = mapped_column(String(10))                     # ET date; nothing fires before it
     conditions: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)   # trigger=conditions: price rules (2026-12-06)
+    trade_check: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)  # buy's odds/news check at arm (info only)
     max_price: Mapped[float | None] = mapped_column(Float)                        # buy cap: never pay above
     min_price: Mapped[float | None] = mapped_column(Float)                        # sell floor: never sell below
     slippage_pct: Mapped[float] = mapped_column(Float, default=0.5)               # limit = ask(1+s) / bid(1-s)

@@ -62,6 +62,32 @@ def _spec(o: StandingOrderSpec) -> dict:
 
 def build_standing_routes(app, eng, auth, config) -> None:
 
+    @app.post("/api/standing/{oid}/trade-check", dependencies=[auth])
+    async def standing_trade_check(oid: str):
+        """Re-run the information-only trade check of an open BUY (e.g. one armed before the check existed)."""
+        svc = _svc(eng)
+        from ..models import StandingOrder
+        async with eng.sf() as session:
+            row = await session.get(StandingOrder, oid)
+        if row is None or row.side != "BUY":
+            raise HTTPException(status_code=404, detail="no such buy")
+        svc._spawn_check(row)
+        return {"started": True}
+
+    @app.get("/api/trade-check/{symbol}", dependencies=[auth])
+    async def trade_check(symbol: str, stopPct: float = 15.0, days: int = 10, band: Optional[float] = None,
+                          targetPct: Optional[float] = None, news: bool = True):
+        """2026-12-06: the odds of a swing buy before it goes in (Monte Carlo 2y + last-60-day regime, history replay
+        of the entry band, headlines, next earnings). Information only - it places and blocks nothing."""
+        from ..research.trade_check import run_check
+        if not (0 < stopPct < 90) or not (1 <= days <= 60):
+            raise HTTPException(status_code=400, detail="stopPct must be in (0, 90) and days in [1, 60]")
+        out = await run_check(eng, symbol, stop_pct=stopPct, days=days, band=band, target_pct=targetPct,
+                              with_news=news)
+        if out.get("error"):
+            raise HTTPException(status_code=404, detail=out["error"])
+        return out
+
     @app.get("/api/standing", dependencies=[auth])
     async def standing_list(open_only: bool = False):
         return {"orders": await _svc(eng).list(include_closed=not open_only),

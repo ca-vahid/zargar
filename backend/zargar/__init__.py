@@ -1,4 +1,4 @@
-__version__ = "0.9.74"
+__version__ = "0.9.75"
 
 
 def _read_build() -> str:

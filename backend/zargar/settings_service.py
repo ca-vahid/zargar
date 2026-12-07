@@ -869,6 +869,9 @@ DEFAULTS: dict[str, Any] = {
     "execution.standing_orders.max_attempts": 5,          # placements per order before it gives up
     "execution.standing_orders.slippage_pct": 0.5,        # default limit = ask x 1.005 / bid x 0.995
     "execution.standing_orders.spend_all_reserve_pct": 3.0,  # spend-all buys keep this % of cash for FX fees + drift
+    "execution.standing_orders.trade_check": True,               # 2026-12-06: odds/news check of every armed BUY (info only)
+    "execution.standing_orders.trade_check_days": 10,            # holding window the check simulates (trading days)
+    "execution.standing_orders.trade_check_default_stop_pct": 15.0,  # stop used when the buy has none
     "ops.gc_freeze": True,                     # 2026-11-09: full GC + gc.freeze() after startup and nightly - session collections skip long-lived state (2.6 s loop stalls)
     "ops.gc_compact_at": "20:00",              # ET, every day: the nightly unfreeze -> collect -> freeze
     # W1.6 (2026-10-02): host clock vs an HTTP Date reference (HEAD) at startup + daily; journaled ClockSkew,
