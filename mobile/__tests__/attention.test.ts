@@ -1,7 +1,7 @@
 import type { DeskQuestion } from '../src/api/endpoints';
 import { newYorkDate } from '../src/lib/market';
 import {
-  armedByText, dayLabel, minutesToTrigger, orderLine, sizeText, standingCounts, type StandingOrder, whenText, withStale,
+  armedByText, conditionsText, dayLabel, minutesToTrigger, orderLine, sizeText, standingCounts, type StandingOrder, whenText, withStale,
 } from '../src/lib/standing';
 import { attentionKeys, attentionOf } from '../src/live/attention';
 import { attentionCount } from '../src/store';
@@ -27,7 +27,7 @@ describe('what needs the person', () => {
     expect(a.questions.map((q) => q.id)).toEqual(['q1']);
     expect(a.drafts).toEqual({ live: 1, practice: 1 });
     expect(a.failed).toEqual({ live: 1, practice: 0 });
-    expect(attentionCount(a)).toBe(4);
+    expect(attentionCount(a)).toBe(3); // the question + the live draft + the live failure: practice never interrupts
   });
   it('lets a draft or a failure go once its last day has passed', () => {
     const old = [order({ expiresOn: '2026-11-16' }), order({ id: 'b', status: 'failed', expiresOn: '2026-11-16' })];
@@ -37,8 +37,8 @@ describe('what needs the person', () => {
     expect(withStale(old, null).map((o) => o.status)).toEqual(['draft', 'failed']); // unknown date: nothing is hidden
   });
   it('keys one alert per question, per plan to arm and per failed order', () => {
-    const keys = attentionKeys([question({})], [order({}), order({ id: 'b' }), order({ id: 'c', status: 'failed' })], '2026-11-18');
-    expect(keys.sort()).toEqual(['draft:p1', 'failed:c', 'q:q1']);
+    const orders = [order({}), order({ id: 'b' }), order({ id: 'c', status: 'failed' }), order({ id: 'd', planId: 'p9', portfolioId: 'sim1' })];
+    expect(attentionKeys([question({})], orders, '2026-11-18', kindOf).sort()).toEqual(['draft:p1', 'failed:c', 'q:q1']);
   });
 });
 
@@ -55,6 +55,13 @@ describe('the newer order fields', () => {
     const sell = { trigger: 'now', notBefore: null, startsOn: '2026-11-19' };
     expect(minutesToTrigger(sell, { weekday: 3, minutes: 10 * 60 }, '2026-11-18')).toBe(1440 - 30); // Wed 10:00 -> Thu 09:30
     expect(minutesToTrigger(sell, { weekday: 4, minutes: 9 * 60 }, '2026-11-19')).toBe(30);
+  });
+  it('words a price-rules trigger and waits for its window', () => {
+    const c = { notBefore: '09:35', until: '15:50', bandPct: 2, maxUpPct: 2, reboundPct: 4 };
+    expect(whenText({ trigger: 'conditions', notBefore: null, startsOn: '2026-12-07', conditions: c }))
+      .toBe('Mon Dec 7 · when your price rules are met, 09:35–15:50 ET');
+    expect(conditionsText(c)).toBe("Buys within 2% of yesterday's close; waits when it is up more than 2%; when down more than 2% it waits for a 4% bounce off the day's low");
+    expect(minutesToTrigger({ trigger: 'conditions', notBefore: null, conditions: c }, { weekday: 1, minutes: 9 * 60 })).toBe(35);
   });
   it('says who armed it when it was not the person', () => {
     expect(armedByText({ armedBy: 'user' })).toBeNull();

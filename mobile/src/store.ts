@@ -24,8 +24,9 @@ export interface Attention {
   drafts: { live: number; practice: number };
   failed: { live: number; practice: number };
 }
-export const attentionCount = (a: Attention) =>
-  a.questions.length + a.drafts.live + a.drafts.practice + a.failed.live + a.failed.practice;
+/** What may interrupt on any screen: Claude's questions and the Live workspace. Practice items are
+ *  counted for the Practice screens but never raise the strip. */
+export const attentionCount = (a: Attention) => a.questions.length + a.drafts.live + a.failed.live;
 
 export interface Toast { id: number; kind: 'ok' | 'error' | 'info'; text: string }
 

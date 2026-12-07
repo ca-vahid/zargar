@@ -2,7 +2,7 @@ import type { AlertItem } from '../src/api/endpoints';
 import type { BrokerState, Portfolio } from '../src/api/types';
 import { brokerCash, withBrokerCash } from '../src/hooks/useBooks';
 import { alertLabel, foldAlerts } from '../src/lib/alerts';
-import { liftEmptyCurve, visibleBooks } from '../src/lib/books';
+import { bookLabel, dayMovePct, liftEmptyCurve, visibleBooks } from '../src/lib/books';
 import { routeForWebPath } from '../src/lib/links';
 import { versionLabel } from '../src/lib/updates';
 
@@ -48,9 +48,9 @@ describe('alerts', () => {
       alert({ kind: 'TechniquePlanError', title: 'INTC: armed plan alert', body: 'stale bars', ts: '0' }),
       alert({ ts: '-1' }),
     ]);
-    expect(g.map((x) => x.count)).toEqual([3, 1, 1]);
+    expect(g.map((x) => x.count)).toEqual([4, 1]); // the same alert folds wherever it sits in the list
     expect(g[0].item.ts).toBe('3');
-    expect(g[0].firstTs).toBe('1');
+    expect(g[0].firstTs).toBe('-1');
   });
   it('names a kind in plain words', () => {
     expect(alertLabel({ kind: 'TechniquePlanError', level: 'warning' })).toBe('Plan alert');
@@ -68,5 +68,21 @@ describe('the version a person sees', () => {
     expect(versionLabel('0.1.0', { embedded: false, publishedAt: new Date(2026, 10, 18, 9) })).toBe('0.1.0 · Nov 18');
     expect(versionLabel('0.1.0', { embedded: true, publishedAt: new Date(2026, 10, 18) })).toBe('0.1.0');
     expect(versionLabel('0.1.0', { embedded: false, publishedAt: null })).toBe('0.1.0');
+  });
+});
+
+describe('account names and margin accounts', () => {
+  it('says a broker account name the short way', () => {
+    expect(bookLabel('Qtrade Direct Investing Q5A29DWF - USD (Margin)')).toBe('Qtrade USD (Margin)');
+    expect(bookLabel('Qtrade Direct Investing Q5A2DLDE - CAD (Margin)')).toBe('Qtrade CAD (Margin)');
+    expect(bookLabel('Wealthsimple Trade (Personal)')).toBe('Wealthsimple (Personal)');
+    expect(bookLabel('Webull (Cash)')).toBe('Webull (Cash)');
+    expect(bookLabel('Live (IBKR)')).toBe('Live (IBKR)');
+    expect(bookLabel('Tips Practice 09-28')).toBe('Tips Practice 09-28');
+  });
+  it('signs the day move of an account worth less than nothing by the move', () => {
+    expect(dayMovePct({ equity: -900, dayStart: -1000 })).toBeCloseTo(10);
+    expect(dayMovePct({ equity: -1100, dayStart: -1000 })).toBeCloseTo(-10);
+    expect(dayMovePct({ equity: 1100, dayStart: 1000 })).toBeCloseTo(10);
   });
 });

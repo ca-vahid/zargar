@@ -15,6 +15,17 @@ export interface StandingOrder {
   spendAll?: boolean;
   /** the first ET day it may fire */
   startsOn?: string | null;
+  /** trigger "conditions": the person's price rules for a buy */
+  conditions?: StandingConditions | null;
+}
+/** Buy while today's move from yesterday's close is within +-bandPct; above +maxUpPct wait; below -bandPct wait
+ *  until it has climbed reboundPct off the day's low; only between notBefore and until (ET), else it expires. */
+export interface StandingConditions { notBefore: string; until: string; bandPct: number; maxUpPct: number; reboundPct: number }
+
+export function conditionsText(c: StandingConditions): string {
+  const band = `within ${c.bandPct}% of yesterday's close`;
+  const up = c.maxUpPct > c.bandPct ? `; waits between +${c.bandPct}% and +${c.maxUpPct}% and above` : `; waits when it is up more than ${c.maxUpPct}%`;
+  return `Buys ${band}${up}; when down more than ${c.bandPct}% it waits for a ${c.reboundPct}% bounce off the day's low`;
 }
 /** The person's time-boxed go-ahead for Claude to arm plans itself, inside money caps the server enforces. */
 export interface StandingDelegation {
@@ -83,8 +94,10 @@ export function dayLabel(date: string): string {
 const daysBetween = (from: string, to: string) =>
   Math.round((new Date(`${to}T12:00:00Z`).getTime() - new Date(`${from}T12:00:00Z`).getTime()) / 86400000);
 
-export function whenText(o: Pick<StandingOrder, 'trigger' | 'notBefore' | 'startsOn'>): string {
-  const when = o.trigger === 'listing' ? 'When it starts trading' : o.trigger === 'at' ? `From ${o.notBefore} ET` : 'At the open';
+export function whenText(o: Pick<StandingOrder, 'trigger' | 'notBefore' | 'startsOn' | 'conditions'>): string {
+  const when = o.trigger === 'listing' ? 'When it starts trading'
+    : o.trigger === 'conditions' ? `When your price rules are met, ${o.conditions?.notBefore ?? '09:45'}–${o.conditions?.until ?? '15:30'} ET`
+    : o.trigger === 'at' ? `From ${o.notBefore} ET` : 'At the open';
   return o.startsOn ? `${dayLabel(o.startsOn)} · ${when.replace(/^\w/, (c) => c.toLowerCase())}` : when === 'At the open' ? 'At the next open' : when;
 }
 
@@ -124,12 +137,12 @@ const CLOSE_MIN = 16 * 60;
  *  from the New York weekday and minute of the day. Null when it has no clock trigger
  *  or the time is unknown. Weekends are skipped; exchange holidays are not known here. */
 export function minutesToTrigger(
-  o: Pick<StandingOrder, 'trigger' | 'notBefore' | 'startsOn'>, at: { weekday: number; minutes: number } | null, today?: string | null,
+  o: Pick<StandingOrder, 'trigger' | 'notBefore' | 'startsOn' | 'conditions'>, at: { weekday: number; minutes: number } | null, today?: string | null,
 ): number | null {
   if (!at || o.trigger === 'listing') return null;
   let target = OPEN_MIN;
-  if (o.trigger === 'at') {
-    const m = /^(\d{1,2}):(\d{2})$/.exec(o.notBefore ?? '');
+  if (o.trigger === 'at' || o.trigger === 'conditions') {
+    const m = /^(\d{1,2}):(\d{2})$/.exec((o.trigger === 'conditions' ? o.conditions?.notBefore ?? '09:45' : o.notBefore) ?? '');
     if (!m) return null;
     target = Math.max(OPEN_MIN, Number(m[1]) * 60 + Number(m[2]));
   }

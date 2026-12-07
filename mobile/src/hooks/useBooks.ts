@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 
 import type { BrokerState, Portfolio } from '../api/types';
-import { visibleBooks, type Workspace } from '../lib/books';
+import { bookLabel, visibleBooks, type Workspace } from '../lib/books';
 import { rateFor } from '../lib/fx';
 import { useStore } from '../store';
 
@@ -38,6 +38,7 @@ export function useBooks(workspace: Workspace, includeResearch = false): Portfol
   const broker = useStore((s) => s.broker);
   const usdCad = useStore((s) => s.quotes['USDCAD=X']?.last ?? null);
   return useMemo(
-    () => visibleBooks(withBrokerCash(portfolios, broker, usdCad), workspace, includeResearch),
+    // screens show the short account name; the server's full one stays in the store
+    () => visibleBooks(withBrokerCash(portfolios, broker, usdCad), workspace, includeResearch).map((b) => ({ ...b, name: bookLabel(b.name) })),
     [portfolios, broker, usdCad, workspace, includeResearch]);
 }

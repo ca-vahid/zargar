@@ -13,17 +13,21 @@ export function alertLabel(a: Pick<AlertItem, 'kind' | 'level'>): string {
   return KIND_LABEL[a.kind] ?? a.kind.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^\w/, (c) => c.toUpperCase()).replace(/ (\w)/g, (m) => m.toLowerCase());
 }
 
-/** The same alert repeated back to back (a broker link that drops every night) becomes
- *  one row with a count, newest first, so one noisy source cannot bury the rest. */
+/** The same alert repeated (a broker link that drops every night, a position flagged every
+ *  morning) becomes one row at its newest time with a count, so one noisy source cannot bury the rest. */
 export function foldAlerts(items: AlertItem[]): AlertGroup[] {
   const out: AlertGroup[] = [];
+  const seen = new Map<string, AlertGroup>();
   for (const a of items) {
-    const prev = out[out.length - 1];
-    if (prev && prev.item.kind === a.kind && prev.item.title === a.title && prev.item.body === a.body) {
+    const key = `${a.kind}|${a.title}|${a.body}`;
+    const prev = seen.get(key);
+    if (prev) {
       prev.count += 1;
       prev.firstTs = a.ts;
     } else {
-      out.push({ item: a, count: 1, firstTs: a.ts });
+      const g = { item: a, count: 1, firstTs: a.ts };
+      seen.set(key, g);
+      out.push(g);
     }
   }
   return out;

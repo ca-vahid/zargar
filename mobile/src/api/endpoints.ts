@@ -166,4 +166,7 @@ export const api = {
   pushUnregister: (token: string) =>
     request<{ ok: boolean }>('DELETE', `/api/push/expo${q({ token })}`),
   pushTest: () => request<{ sent: number }>('POST', '/api/push/test'),
+  /** what the server lets through to the phone, and how many it sent or kept quiet since it started */
+  pushPolicy: () => request<{ scope: 'attention' | 'all'; stats: Record<string, number> }>('GET', '/api/push/policy'),
+  setPushScope: (scope: 'attention' | 'all') => request<unknown>('PATCH', '/api/settings', { 'mobile.push_scope': scope }),
 };

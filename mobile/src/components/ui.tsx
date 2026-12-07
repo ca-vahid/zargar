@@ -58,15 +58,15 @@ function AttentionStrip() {
   const a = useStore((s) => s.attention);
   if (!attentionCount(a)) return null;
   const q = a.questions.length;
-  const failed = a.failed.live + a.failed.practice;
-  const drafts = a.drafts.live + a.drafts.practice;
+  const failed = a.failed.live;
+  const drafts = a.drafts.live;
   const text = q ? (q === 1 ? 'Claude has a question for you' : `${q} questions are waiting for your answer`)
     : failed ? `${failed} standing order${failed > 1 ? 's' : ''} failed`
     : `${drafts} standing order${drafts > 1 ? 's are' : ' is'} waiting for your arm`;
   const go = () => {
     if (q) { router.navigate('/questions'); return; }
     // the order lives in one workspace: show that one
-    setWorkspace((failed ? a.failed : a.drafts).live ? 'live' : 'practice');
+    setWorkspace('live');
     router.navigate('/orders?tab=standing' as any);
   };
   const urgent = q > 0 || failed > 0;

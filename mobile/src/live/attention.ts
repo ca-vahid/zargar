@@ -11,6 +11,9 @@ import { type Attention, useStore } from '../store';
 // One watcher for the whole app: what waits for the person, on either workspace, whatever
 // screen is open. It polls (questions and standing orders have no live topic) while the app
 // is in the foreground, and says so once - a buzz and a line - when something new arrives.
+// Only what needs the person on a real or paper account, and Claude's questions, may interrupt:
+// practice items are counted (the Practice workspace shows them) but never buzz or raise the strip.
+// Opening the app is not news: what was already waiting shows on the strip without a buzz.
 
 const EVERY_MS = 20000;
 let timer: ReturnType<typeof setInterval> | null = null;
@@ -32,9 +35,12 @@ export function attentionOf(
 }
 
 /** One key per thing that can be new: a question, a plan to arm, a failed order. */
-export function attentionKeys(questions: DeskQuestion[], orders: StandingOrder[], today: string | null): string[] {
+export function attentionKeys(
+  questions: DeskQuestion[], orders: StandingOrder[], today: string | null, kindOf?: (portfolioId: string) => string | undefined,
+): string[] {
   const keys = questions.filter((q) => q.status === 'open').map((q) => `q:${q.id}`);
   for (const o of withStale(orders, today)) {
+    if (kindOf && workspaceOf(kindOf(o.portfolioId)) !== 'live') continue; // practice never interrupts
     if (o.status === 'draft') keys.push(`draft:${o.planId ?? o.id}`);
     else if (o.status === 'failed') keys.push(`failed:${o.id}`);
   }
@@ -45,6 +51,7 @@ function announce(fresh: string[], a: Attention) {
   const q = fresh.filter((k) => k.startsWith('q:')).length;
   const drafts = fresh.filter((k) => k.startsWith('draft:')).length;
   const failed = fresh.filter((k) => k.startsWith('failed:')).length;
+  if (!q && !drafts && !failed) return;
   const text = q ? (q === 1 ? `Claude asks: ${a.questions[0]?.text ?? 'a question for you'}` : `${q} questions are waiting for your answer`)
     : failed ? `${failed} standing order${failed > 1 ? 's' : ''} failed` : `${drafts} plan${drafts > 1 ? 's are' : ' is'} waiting for your arm`;
   useStore.getState().toast(failed && !q ? 'error' : 'info', text);
@@ -60,12 +67,13 @@ export async function refreshAttention(): Promise<void> {
   const today = newYorkDate(Date.now());
   const books = useStore.getState().portfolios;
   if (!books.length) return; // the snapshot has not arrived: an order's workspace is not known yet
-  const next = attentionOf(questions, standing.orders, (pid) => books.find((b) => b.id === pid)?.kind, today);
+  const kindOf = (pid: string) => books.find((b) => b.id === pid)?.kind;
+  const next = attentionOf(questions, standing.orders, kindOf, today);
   useStore.getState().set({ attention: next });
-  const keys = attentionKeys(questions, standing.orders, today);
+  const keys = attentionKeys(questions, standing.orders, today, kindOf);
   const fresh = keys.filter((k) => !known.has(k));
   known = new Set(keys);
-  if (fresh.length && (first ? true : true)) announce(fresh, next);
+  if (fresh.length && !first) announce(fresh, next);
   first = false;
 }
 

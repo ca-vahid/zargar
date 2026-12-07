@@ -6,7 +6,9 @@ import { canLock } from '@/auth/lock';
 import { setLockEnabled, signOut } from '@/auth/session';
 import { CurrencySwitch } from '@/components/Header';
 import { UpdateCard } from '@/components/UpdateCard';
-import { Button, Card, Row, Screen, Section, Txt } from '@/components/ui';
+import { Button, Card, Chips, Row, Screen, Section, Txt } from '@/components/ui';
+import { usePoll } from '@/hooks/usePoll';
+import { ApiError } from '@/api/client';
 import { runAction } from '@/lib/actions';
 import { disablePush, enablePush, pushState, type PushState } from '@/notifications/push';
 import { useStore } from '@/store';
@@ -22,6 +24,17 @@ export default function SettingsScreen() {
   const [lockable, setLockable] = useState(false);
   const [busy, setBusy] = useState(false);
   const toast = useStore.getState().toast;
+  // an older server has no policy route: the choice is then not offered
+  const policy = usePoll(() => api.pushPolicy().catch((e) => { if (e instanceof ApiError && e.status === 404) return null; throw e; }), 60000, [], 'push:policy');
+  const sums = (prefix: string) => Object.entries(policy.data?.stats ?? {}).filter(([k]) => k.startsWith(prefix)).reduce((n, [, v]) => n + v, 0);
+  const setScope = (scope: 'attention' | 'all') => {
+    if (scope === policy.data?.scope) return;
+    void runAction(
+      scope === 'all'
+        ? { title: 'Notify about everything?', body: 'Practice plans, tip cards on practice books, the morning report and feed notices will buzz this phone again.', confirmLabel: 'Everything' }
+        : { title: 'Only what needs you?', body: 'The phone buzzes for Claude\'s questions, plans and cards waiting for you, real-money fills, exits and failures, and the kill switch. Practice stays silent.', confirmLabel: 'Only what needs me' },
+      () => api.setPushScope(scope), scope === 'all' ? 'Notifying about everything' : 'Notifying only what needs you').then((ok) => { if (ok) policy.refresh(); });
+  };
 
   useEffect(() => {
     void pushState().then(setPush);
@@ -64,6 +77,19 @@ export default function SettingsScreen() {
               onValueChange={(v) => void togglePush(v)} trackColor={{ true: t.accent, false: t.surface3 }} />} />
           {push?.status === 'on' && <Button small kind="plain" label="Send a test notification" onPress={() => void testPush()} />}
         </Card>
+        {!!policy.data && (
+          <Card>
+            <Txt style={{ fontWeight: '700' }}>What buzzes this phone</Txt>
+            <Chips value={policy.data.scope} onChange={setScope}
+              options={[{ key: 'attention', label: 'Only what needs me' }, { key: 'all', label: 'Everything' }]} />
+            <Txt v="small" dim>
+              {policy.data.scope === 'attention'
+                ? 'Claude\'s questions, plans and cards waiting for you, real-money fills, exits and failures, and the kill switch. Practice books, the morning report and feed notices stay silent; they are still listed under Alerts.'
+                : 'Every notification the desk sends, practice included.'}
+            </Txt>
+            <Txt v="small" faint num>Since the server last started: {sums('sent:')} sent · {sums('quiet:')} kept quiet</Txt>
+          </Card>
+        )}
       </Section>
 
       <Section title="Display">

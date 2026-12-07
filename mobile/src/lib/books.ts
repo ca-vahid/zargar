@@ -51,6 +51,17 @@ export function liftEmptyCurve<P extends [number, number]>(curve: P[], equity: n
   return curve.map((p) => [p[0], equity] as unknown as P);
 }
 
+/** A broker's account name as a person says it: "Qtrade Direct Investing Q5A29DWF - USD (Margin)" is
+ *  "Qtrade USD (Margin)". Drops the product name and the account number; never the account type. */
+export function bookLabel(name: string | null | undefined): string {
+  const out = (name ?? '')
+    .replace(/Direct Investing/gi, ' ')
+    .replace(/Wealthsimple Trade/gi, 'Wealthsimple')
+    .split(/\s+/).filter((w) => !(/^[A-Z0-9]{6,}$/.test(w) && /\d/.test(w) && /[A-Z]/.test(w))).join(' ')
+    .replace(/\s+-\s+/g, ' ').replace(/\(\s+/g, '(').replace(/\s{2,}/g, ' ').trim();
+  return out || (name ?? '');
+}
+
 /** Today's move in the book's own currency: live equity against the server's
  *  day-start anchor (the previous session's close). Null when either is unknown. */
 export function dayMove(p: Pick<Portfolio, 'equity' | 'dayStart'>): number | null {
@@ -61,5 +72,6 @@ export function dayMove(p: Pick<Portfolio, 'equity' | 'dayStart'>): number | nul
 export function dayMovePct(p: Pick<Portfolio, 'equity' | 'dayStart'>): number | null {
   const m = dayMove(p);
   if (m == null || !p.dayStart) return null;
-  return (m / p.dayStart) * 100;
+  // a margin account can be worth less than nothing: the sign of the move is the move's, not the base's
+  return (m / Math.abs(p.dayStart)) * 100;
 }

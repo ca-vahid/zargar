@@ -1,6 +1,7 @@
 import { useCallback } from 'react';
 
 import { api } from '../api/endpoints';
+import { bookLabel } from '../lib/books';
 import { useStore } from '../store';
 import { usePoll } from './usePoll';
 
@@ -13,7 +14,7 @@ export function useBrokers(): (portfolioId: string) => BookBroker {
   const providers = list.data?.providers;
   return useCallback((portfolioId: string) => {
     const book = portfolios.find((p) => p.id === portfolioId);
-    const base = { name: book?.name ?? portfolioId.slice(0, 8), kind: book?.kind, currency: book?.baseCurrency };
+    const base = { name: book ? bookLabel(book.name) : portfolioId.slice(0, 8), kind: book?.kind, currency: book?.baseCurrency };
     for (const pr of providers ?? []) {
       if (pr.accounts.some((a) => a.portfolioId === portfolioId)) return { ...base, broker: pr.broker, logoUrl: pr.logoUrl ?? null };
     }

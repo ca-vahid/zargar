@@ -13,7 +13,7 @@ import { clock, price, qty } from '@/lib/format';
 import { useBooks } from '@/hooks/useBooks';
 import { newYorkDate, newYorkTime } from '@/lib/market';
 import {
-  armedByText, dayLabel, exitsText, groupPlans, guardText, isOpen, isRunning, minutesToTrigger, orderLine, preflightText, priceSign, sizeText,
+  armedByText, conditionsText, dayLabel, exitsText, groupPlans, guardText, isOpen, isRunning, minutesToTrigger, orderLine, preflightText, priceSign, sizeText,
   STATUS_LABEL, type StandingOrder, type StandingPlan, type StandingPreflight, statusTone, waitText, whenText,
 } from '@/lib/standing';
 import { useStore } from '@/store';
@@ -76,10 +76,11 @@ function OrderStep({ o, last, account, at, today, now, busy, preflight, history,
         </View>
         {!!account && <Line icon="business-outline" text={account} />}
         <Line icon="shield-checkmark-outline" text={`${guardText(o)} · limit within ${o.slippagePct}% of the quote`} />
+        {o.trigger === 'conditions' && !!o.conditions && <Line icon="options-outline" text={conditionsText(o.conditions)} />}
         {!!exits && <Line icon="flag-outline" text={`After it fills: ${exits}`} />}
         {!!by && <Line icon="key-outline" color={t.accent} text={by} />}
         {wait != null && !history && (
-          <Line icon="time-outline" text={wait <= 0 ? 'Its window is open now' : `Can fire ${waitText(wait)} · ${localAt(now, wait)} your time`} />
+          <Line icon="time-outline" text={wait <= 0 ? (o.trigger === 'conditions' ? 'Watching the price now' : 'Its window is open now') : `Can fire ${waitText(wait)} · ${localAt(now, wait)} your time`} />
         )}
         {o.filledQty > 0 && <Line icon="checkmark-circle" color={t.up} text={`Filled ${qty(o.filledQty)} at ${priceSign(o.symbol)}${price(o.avgFillPrice)}`} />}
         {o.attempts.length > 1 && isOpen(o.status) && <Line icon="repeat-outline" text={`Re-priced ${o.attempts.length - 1} time${o.attempts.length > 2 ? 's' : ''}`} />}

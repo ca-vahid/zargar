@@ -5,7 +5,9 @@ import { TextInput, View } from 'react-native';
 import { api } from '../api/endpoints';
 import type { Portfolio } from '../api/types';
 import { runAction } from '../lib/actions';
+import { bookLabel } from '../lib/books';
 import { dayTime, money } from '../lib/format';
+import { useStore } from '../store';
 import type { StandingDelegation } from '../lib/standing';
 import { radius, space, useTheme } from '../theme';
 import { Meter } from './graphics';
@@ -26,7 +28,14 @@ export function DelegationCard({ delegations, books, onChanged }: { delegations:
   const [total, setTotal] = useState('');
   const [busy, setBusy] = useState(false);
   const real = books.filter((b) => b.kind === 'live');
-  const names = (ids: string[]) => ids.map((id) => books.find((b) => b.id === id)?.name ?? id.slice(0, 6)).join(' · ');
+  // name every covered account, also the ones not on screen (empty or in the other workspace)
+  const all = useStore((s) => s.portfolios);
+  const names = (ids: string[]) => {
+    const known = ids.map((id) => all.find((b) => b.id === id)).filter((b) => !!b && !b.archived).map((b) => bookLabel(b!.name));
+    const uniq = [...new Set(known)];
+    const rest = ids.length - known.length;
+    return uniq.join(' · ') + (rest > 0 ? ` · ${rest} closed account${rest > 1 ? 's' : ''}` : '');
+  };
 
   if (active) {
     const used = active.maxTotalNotional ? active.committed / active.maxTotalNotional : 0;
