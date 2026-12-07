@@ -1572,10 +1572,11 @@ class StandingOrder(Base):
     qty: Mapped[float | None] = mapped_column(Float)                              # exact quantity, or ...
     budget: Mapped[float | None] = mapped_column(Float)                           # ... spend up to this (buy only)
     spend_all: Mapped[bool] = mapped_column(Boolean, default=False)               # buy: size from the book's cash at fire time
-    trigger: Mapped[str] = mapped_column(String(12), default="now")               # now | at | listing
+    trigger: Mapped[str] = mapped_column(String(12), default="now")               # now | at | listing | conditions
     not_before: Mapped[str | None] = mapped_column(String(5))                     # "HH:MM" ET (trigger=at)
     expires_on: Mapped[str] = mapped_column(String(10), index=True)               # ET date; unfilled after it = expired
     starts_on: Mapped[str | None] = mapped_column(String(10))                     # ET date; nothing fires before it
+    conditions: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)   # trigger=conditions: price rules (2026-12-06)
     max_price: Mapped[float | None] = mapped_column(Float)                        # buy cap: never pay above
     min_price: Mapped[float | None] = mapped_column(Float)                        # sell floor: never sell below
     slippage_pct: Mapped[float] = mapped_column(Float, default=0.5)               # limit = ask(1+s) / bid(1-s)
