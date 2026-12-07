@@ -61,9 +61,10 @@ function OrderStep({ o, last, account, at, today, now, busy, preflight, history,
         {!last && <View style={{ flex: 1, width: 2, backgroundColor: t.line, marginTop: 4 }} />}
       </View>
       <View style={{ flex: 1, gap: 6, paddingBottom: last ? 0 : space.lg }}>
-        <View style={styles.rowBetween}>
-          <Txt v="small" faint num style={{ fontWeight: '700', letterSpacing: 0.4 }}>{whenText(o).toUpperCase()}</Txt>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+        {/* the "when" line can wrap (a dated price-rules trigger): it takes the room, the status keeps its own */}
+        <View style={{ flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: space.sm }}>
+          <Txt v="small" faint num style={{ flex: 1, fontWeight: '700', letterSpacing: 0.4 }}>{whenText(o).toUpperCase()}</Txt>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
             {isRunning(o.status) && <ActivityIndicator size="small" color={t.warn} />}
             <Pill kind={tone} text={STATUS_LABEL[o.status] ?? o.status} />
           </View>
