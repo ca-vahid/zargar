@@ -5,6 +5,7 @@ import { BrokerIcon } from "../components/BrokerIcon";
 import { SymIcon } from "../components/SymIcon";
 import { EmptyState, ErrorState, Spinner } from "../components/ui";
 import { IconCheck, IconClock, IconWarn, IconX } from "../components/icons";
+import { TradeCheckBox, type TradeCheck } from "../components/TradeCheckBox";
 
 /** Standing orders (2026-11-14): the user's own order plans. Claude drafts them from what the user asked for;
  *  the user reviews here and arms a whole plan with one click (+ confirm). Real-money books also need the
@@ -19,6 +20,8 @@ type SO = {
   slippagePct: number; takeProfitPct: number | null; stopLossPct: number | null; status: string;
   note: string | null; lastError: string | null; filledQty: number; avgFillPrice: number | null;
   attempts: Attempt[]; armConfirm: string; positionId: string | null; armedBy?: string;
+  conditions?: { notBefore: string; until: string; bandPct: number; maxUpPct: number; reboundPct: number } | null;
+  tradeCheck?: TradeCheck | null;
 };
 type Delegation = {
   id: string; portfolioIds: string[]; startsAt: string; endsAt: string; maxOrderNotional: number;
@@ -121,7 +124,10 @@ export function StandingPage() {
   };
 
   const size = (o: SO) => (o.qty ? `${o.qty} sh` : `up to $${(o.budget ?? 0).toLocaleString()}`);
-  const when = (o: SO) => (o.trigger === "listing" ? "when it starts trading" : o.trigger === "at" ? `from ${o.notBefore} ET` : "at the next open");
+  const when = (o: SO) => (o.trigger === "listing" ? "when it starts trading" : o.trigger === "at" ? `from ${o.notBefore} ET`
+    : o.trigger === "conditions" && o.conditions
+      ? `on price rules ${o.conditions.notBefore}–${o.conditions.until} ET (±${o.conditions.bandPct}%, wait above +${o.conditions.maxUpPct}%, ${o.conditions.reboundPct}% bounce)`
+      : "at the next open");
   const guard = (o: SO) => (o.side === "BUY"
     ? (o.maxPrice ? `pay ≤ $${o.maxPrice.toFixed(2)}` : "no price cap")
     : (o.minPrice ? `sell ≥ $${o.minPrice.toFixed(2)}` : "no price floor"));
@@ -185,7 +191,9 @@ export function StandingPage() {
                     </td>
                     <td><span className="so-when"><IconClock />{when(o)}<span className="so-dim"> · until {o.expiresOn}</span></span></td>
                     <td className="so-dim">{guard(o)} · ±{o.slippagePct}%</td>
-                    <td className="so-dim">{exits(o) || "—"}</td>
+                    <td className="so-dim">{exits(o) || "—"}
+                      {o.tradeCheck?.summary && <div className="tc-card" title="Trade check at arming - information only">check: {o.tradeCheck.summary}</div>}
+                    </td>
                     <td>
                       <span className={`status-pill ${PILL[o.status] ?? "dim"}`}>
                         {LIVE_RUN.has(o.status) && <span className="spinner so-spin" />}{LABEL[o.status] ?? o.status}
@@ -330,6 +338,8 @@ export function StandingPage() {
       </div>
 
       {delegationCard}
+
+      <TradeCheckBox />
 
       {loadErr && <ErrorState message={`Could not load standing orders: ${loadErr}`} onRetry={load} />}
       {actErr && <ErrorState message={actErr} />}

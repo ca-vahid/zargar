@@ -505,8 +505,38 @@ class StandingOrderService:
                              f"({'repair of your armed order' if armed_by.startswith('claude:repair:') else 'delegation'})"
                              f" - {row.plan_name or row.note or ''}".strip(),
                              key=f"delegated-arm:{row.id}", portfolio_id=row.portfolio_id)
+        if row.side == "BUY" and bool(self.s("trade_check", True)):
+            self._spawn_check(row)
         self.start()
         return self.to_dict(row)
+
+    def _spawn_check(self, row: StandingOrder) -> None:
+        """2026-12-06 (user: "run it on my orders too"): the trade check of an armed BUY - information only. Runs in
+        the background (it fetches history + news), is journaled (TradeCheck) and stored on the row for the card;
+        it never changes, delays or blocks the order."""
+        import asyncio
+        oid, sym, pid = row.id, row.symbol, row.portfolio_id
+        stop = float(row.stop_loss_pct or self.s("trade_check_default_stop_pct", 15.0))
+        band = float((row.conditions or {}).get("bandPct")) if row.trigger == "conditions" and row.conditions else None
+        tp = row.take_profit_pct
+
+        async def go():
+            try:
+                from ..research.trade_check import run_check
+                chk = await run_check(self.engine, sym, stop_pct=stop, days=int(self.s("trade_check_days", 10)),
+                                      band=band, target_pct=tp)
+                keep = ("version", "summary", "stopPct", "days", "monteCarlo", "monteCarloRecent", "history",
+                        "snapshot", "nextEarnings", "earningsInHold", "at", "error")
+                await self._update(oid, trade_check={k: chk.get(k) for k in keep})
+                await self.engine.journal.append(ev.TRADE_CHECK, {"standingOrderId": oid, "symbol": sym,
+                                                                  **{k: chk.get(k) for k in keep}},
+                                                 portfolio_id=pid)
+            except Exception:                                   # noqa: BLE001 - a check never breaks an order
+                log.warning("trade check for standing order %s failed", oid, exc_info=True)
+        self._checks = getattr(self, "_checks", set())
+        t = asyncio.create_task(go())
+        self._checks.add(t)
+        t.add_done_callback(self._checks.discard)
 
     def _name(self, pid: str) -> str:
         return (self.engine.positions.portfolio(pid) or {}).get("name") or pid[:8]
@@ -977,7 +1007,7 @@ class StandingOrderService:
                 "attempts": list(r.attempts or []), "filledQty": r.filled_qty, "avgFillPrice": r.avg_fill_price,
                 "positionId": r.position_id, "armConfirm": confirm_phrase(r.id), "armedBy": r.armed_by or "user",
                 "repairOf": r.repair_of, "spendAll": bool(r.spend_all), "startsOn": r.starts_on,
-                "conditions": r.conditions,
+                "conditions": r.conditions, "tradeCheck": r.trade_check,
                 "armedAt": r.armed_at.isoformat() if r.armed_at else None,
                 "createdAt": r.created_at.isoformat() if r.created_at else None}
 

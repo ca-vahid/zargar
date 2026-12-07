@@ -663,3 +663,22 @@ async def test_routes_read_the_agent(agent_rig, engine):
 async def _count(engine, kind: str) -> int:
     async with engine.sf() as s:
         return (await s.execute(select(func.count()).select_from(Event).where(Event.type == kind))).scalar_one()
+
+
+async def test_odds_and_news_tools_and_every_accepted_proposal_carries_a_trade_check(agent_rig, engine, monkeypatch):
+    """2026-12-06 (user): the trade check as Scout tools + recorded on each accepted proposal - information only."""
+    svc, today = agent_rig
+    day = today.isoformat()
+
+    async def no_news(sym, hours=72.0):
+        return [{"at": "12-07 01:00 ET", "title": "Fed decision week", "tags": ["macro"], "link": ""}]
+    monkeypatch.setattr("zargar.research.trade_check.fetch_news", no_news)
+    from zargar.techniques.scout.agent import RunState
+    st = RunState()
+    txt = await svc.agent.run_tool(st, "odds", {"ticker": "AAPL", "stop_pct": 8, "horizon_sessions": 8}, day, "agent_claude")
+    assert "AAPL odds, 8% stop over 8 sessions: stop first" in txt and "history:" in txt
+    assert "stop_pct must be" in await svc.agent.run_tool(st, "odds", {"ticker": "AAPL", "stop_pct": 80}, day, "x")
+    assert "Fed decision week [macro]" in await svc.agent.run_tool(st, "news", {"ticker": "AAPL"}, day, "x")
+    plan = {"entry": {"kind": "now", "ref": 100.0}, "stop": 92.0, "horizon": 8}
+    chk = await svc.agent._proposal_check("AAPL", plan, day)
+    assert chk and chk["stopPct"] == 8.0 and chk["days"] == 8 and "stop hit within 8d" in chk["summary"]

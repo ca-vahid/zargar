@@ -3101,3 +3101,15 @@ input[type="number"].disc-days { width: 48px; padding: 2px 4px;
 .so-armed-by { font-size: 11px; margin-top: 2px; }
 .so-confirm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .so-delegation-form .so-plan-title { display: flex; flex-direction: column; gap: 4px; }
+
+/* Trade check (2026-12-06) */
+.tc-box .tc-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; }
+.tc-box .tc-form input { width: 90px; }
+.tc-box .tc-form label { display: inline-flex; gap: 4px; align-items: center; font-size: 12px; color: var(--text-dim); }
+.tc-box .tc-form label input { width: 56px; }
+.tc-result { padding: 4px 12px 12px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.tc-tbl td, .tc-tbl th { padding: 2px 8px; }
+.tc-warn td { color: var(--loss, #c0392b); }
+.tc-news a { color: inherit; }
+.tc-note { font-size: 11px; }
+.tc-card { margin-top: 2px; font-size: 11px; }

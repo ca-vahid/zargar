@@ -116,6 +116,18 @@ TOOLS: list[dict] = [
      "input_schema": {"type": "object", "properties": {"ticker": {"type": "string"}}, "required": ["ticker"]}},
     {"name": "events", "description": "The next earnings date(s) for one ticker and where the date comes from.",
      "input_schema": {"type": "object", "properties": {"ticker": {"type": "string"}}, "required": ["ticker"]}},
+    {"name": "odds", "description": "Trade check for a planned long: 10,000 simulated paths of the holding window built "
+     "from the stock's own real days (full history AND the last 60 sessions alone) plus every past day replayed with "
+     "the same stop - the chance the stop is hit first, the median/10th/90th percentile outcome. Information for your "
+     "judgement, not a rule.",
+     "input_schema": {"type": "object", "properties": {"ticker": {"type": "string"},
+                                                       "stop_pct": {"type": "number", "description": "stop distance below entry, %"},
+                                                       "horizon_sessions": {"type": "integer"},
+                                                       "target_pct": {"type": "number"}},
+                      "required": ["ticker", "stop_pct"]}},
+    {"name": "news", "description": "Headlines on one ticker from the last 72 hours, tagged (earnings, analyst, deal, "
+     "regulatory, macro).",
+     "input_schema": {"type": "object", "properties": {"ticker": {"type": "string"}}, "required": ["ticker"]}},
     {"name": "book", "description": "The research book: cash, equity, open positions with stops and targets.",
      "input_schema": {"type": "object", "properties": {}}},
     {"name": "past_cases", "description": "Your closed picks (result in R, exit reason, best and worst move while "
@@ -381,6 +393,34 @@ class AgentDesk:
         except Exception as exc:                 # noqa: BLE001 - a tool failure is a tool result
             return f"{t}: options data failed ({type(exc).__name__})."
 
+    async def odds_text(self, t: str, args: dict, day: str) -> str:
+        """2026-12-06 (user): the trade check as a Scout tool - bars strictly before `day` (no look-ahead)."""
+        import asyncio as _aio
+        from ...research.trade_check import assemble
+        if not t:
+            return "ticker required"
+        try:
+            sp = float(args.get("stop_pct"))
+        except (TypeError, ValueError):
+            return "stop_pct required (stop distance below entry, %)"
+        if not 0 < sp < 60:
+            return "stop_pct must be between 0 and 60"
+        days = max(1, min(40, int(args.get("horizon_sessions") or 10)))
+        tp = args.get("target_pct")
+        chk = await _aio.to_thread(assemble, t, await self.bars(t, day, days=760), stop_pct=sp, days=days,
+                                   target_pct=float(tp) if tp else None, replays=4000)
+        if chk.get("error"):
+            return f"{t}: {chk['error']}"
+        mc, rc, h = chk["monteCarlo"], chk.get("monteCarloRecent") or {}, chk["history"]
+        line = (f"{t} odds, {sp:g}% stop over {days} sessions: stop first {mc['stopFirst']:.0%} (full history), "
+                f"{rc.get('stopFirst', 0):.0%} (last 60 sessions); median {mc['median']:+.1f}% / recent "
+                f"{rc.get('median', 0):+.1f}%; p10 {mc['p10']:+.1f}%, p90 {mc['p90']:+.1f}%")
+        if tp:
+            line += f"; target first {mc['targetFirst']:.0%} / recent {rc.get('targetFirst', 0):.0%}"
+        if h.get("entries"):
+            line += f"; history: stop {h['stopFirst']:.0%} of {h['entries']} past days, ended up {h['endedUp']:.0%}"
+        return line
+
     # ------------------------------------------------------------------ tools
     async def run_tool(self, st: RunState, name: str, args: dict, day: str, book: str) -> str:
         t = str((args or {}).get("ticker") or "").upper().strip()[:12]
@@ -412,6 +452,15 @@ class AgentDesk:
                 st.earnings[t] = fut
                 txt = (f"{t} next earnings date(s): {', '.join(fut)} ({src})" if fut
                        else f"{t} next earnings date: unknown (no calendar entry and no filing history)")
+                return st.add(name, args, txt)
+            if name == "odds":
+                return st.add(name, args, await self.odds_text(t, args, day))
+            if name == "news":
+                from ...research.trade_check import fetch_news
+                items = await fetch_news(t)
+                txt = (f"{t} headlines (72h): " + " | ".join(
+                    f"{n['at']} {n['title']}" + (f" [{','.join(n['tags'])}]" if n['tags'] else "") for n in items)
+                       ) if items else f"{t}: no headlines in the last 72 hours"
                 return st.add(name, args, txt)
             if name == "book":
                 txt, _ = await self.book_text(book)
@@ -694,6 +743,8 @@ class AgentDesk:
             if chk.ok and len([x for x in out if x["check"]["ok"]]) >= lim.max_proposals:
                 chk.ok, chk.reasons = False, [f"more than {lim.max_proposals} proposals: kept the first {lim.max_proposals}"]
             rec = {"ticker": chk.ticker, "proposal": p, "check": chk.to_dict()}
+            if chk.ok and chk.plan:
+                rec["tradeCheck"] = await self._proposal_check(chk.ticker, chk.plan, day)
             if chk.ok:
                 proposed.add(chk.ticker)
                 rec["candidateId"] = await self._enqueue(PICK_KIND, BOOK_OF[lane], chk.ticker, day, now, chk.plan,
@@ -706,8 +757,31 @@ class AgentDesk:
                 "technique": TECHNIQUE_ID, "runId": run_id, "lane": lane, "ticker": chk.ticker, "ok": chk.ok,
                 "reasons": chk.reasons, "notes": chk.notes, "plan": chk.plan, "evidence": chk.evidence,
                 "droppedEvidence": chk.dropped_evidence, "candidateId": rec.get("candidateId"),
-                "twin": rec.get("twin")}, aggregate_type="scout", aggregate_id=run_id)
+                "twin": rec.get("twin"), "tradeCheck": rec.get("tradeCheck")}, aggregate_type="scout", aggregate_id=run_id)
         return out
+
+    async def _proposal_check(self, t: str, plan: dict, day: str) -> dict | None:
+        """The trade check recorded on every accepted proposal - INFORMATION ONLY (user 2026-12-06: review after ~2
+        weeks whether the warnings predict losers before it ever gates anything)."""
+        import asyncio as _aio
+        from ...research.trade_check import assemble, summarize
+        try:
+            bars = await self.bars(t, day, days=760)
+            e = plan.get("entry") if isinstance(plan.get("entry"), dict) else {}
+            ref = float(e.get("ref") or e.get("limit") or (bars[-1].close if bars else 0) or 0)
+            stop = float(plan.get("stop") or 0)
+            if not (ref > 0 and 0 < stop < ref):
+                return None
+            sp = round((ref - stop) / ref * 100, 2)
+            days = int(plan.get("horizonSessions") or plan.get("timeStopSessions") or plan.get("horizon") or 10)
+            chk = await _aio.to_thread(assemble, t, bars, stop_pct=sp, days=max(1, min(40, days)), entry=ref,
+                                       replays=4000)
+            if chk.get("error"):
+                return {"error": chk["error"]}
+            chk["summary"] = summarize(chk)
+            return {k: chk.get(k) for k in ("summary", "stopPct", "days", "monteCarlo", "monteCarloRecent", "history")}
+        except Exception as exc:                 # noqa: BLE001 - information only
+            return {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
 
     async def _enqueue(self, kind: str, book: str, ticker: str, day: str, now: dt.datetime, plan: dict,
                        evidence: dict) -> str | None:
