@@ -104,6 +104,55 @@ def exit_policy(avg: float, take_profit_pct: float | None, stop_loss_pct: float 
     return pol
 
 
+WINDOW_OVER = "conditions window over"
+COND_DEFAULTS = {"notBefore": "09:45", "until": "15:30", "bandPct": 1.0, "maxUpPct": 1.0, "reboundPct": 2.0}
+
+
+def _hm(v: str) -> tuple[int, int]:
+    hh, mm = str(v).split(":")
+    return int(hh), int(mm)
+
+
+def normalize_conditions(c: dict) -> dict:
+    """2026-12-06 (user's buy rules): `bandPct` - buy while today's move from the previous close is within +-band;
+    `maxUpPct` - above +maxUp wait (too far up); below -band wait while it keeps falling, unless it has climbed
+    `reboundPct` off the session low (then buy); only between `notBefore` and `until` ET, else the order expires."""
+    out = dict(COND_DEFAULTS)
+    out.update({k: v for k, v in (c or {}).items() if k in COND_DEFAULTS and v is not None})
+    for k in ("bandPct", "maxUpPct", "reboundPct"):
+        out[k] = float(out[k])
+        if not 0 < out[k] < 50:
+            raise ValueError(f"conditions.{k} must be a percentage between 0 and 50")
+    if out["maxUpPct"] < out["bandPct"]:
+        raise ValueError("conditions.maxUpPct must be >= bandPct")
+    a, b = _hm(out["notBefore"]), _hm(out["until"])
+    if not ((9, 30) <= a < b <= (16, 0)):
+        raise ValueError("conditions window must lie inside 09:30-16:00 ET with notBefore < until")
+    return out
+
+
+def conditions_met(c: dict, q, now: dt.datetime) -> tuple[bool, str]:
+    """Pure: the user's price rules on a live quote (move vs the previous close, rebound off the session low)."""
+    c = {**COND_DEFAULTS, **(c or {})}
+    px = q.last or ((q.bid + q.ask) / 2 if q.bid and q.ask else None)
+    prev = getattr(q, "prev_close", None)
+    if not px or not prev:
+        return False, "no previous close / price yet"
+    move = (px / prev - 1.0) * 100.0
+    band, up, reb = float(c["bandPct"]), float(c["maxUpPct"]), float(c["reboundPct"])
+    if move > up:
+        return False, f"up {move:+.2f}% today (above +{up:g}%) - waiting"
+    if -band <= move <= band:
+        return True, f"within +-{band:g}% ({move:+.2f}%)"
+    if move > band:                                     # between band and maxUp
+        return False, f"up {move:+.2f}% (between +{band:g}% and +{up:g}%) - waiting"
+    low = getattr(q, "day_low", None) or px
+    rebound = (px / low - 1.0) * 100.0 if low else 0.0
+    if rebound >= reb:
+        return True, f"down {move:+.2f}% but up {rebound:.2f}% off the low {low:.2f} (>= {reb:g}%)"
+    return False, f"down {move:+.2f}%, only {rebound:.2f}% off the low - waiting"
+
+
 class StandingOrderService:
     def __init__(self, engine) -> None:
         self.engine = engine
@@ -141,8 +190,13 @@ class StandingOrderService:
         if budget and side != "BUY":
             raise ValueError("budget is for buys; a sell takes qty")
         trigger = str(spec.get("trigger") or "now")
-        if trigger not in ("now", "at", "listing"):
-            raise ValueError("trigger must be now, at or listing")
+        if trigger not in ("now", "at", "listing", "conditions"):
+            raise ValueError("trigger must be now, at, listing or conditions")
+        conditions = None
+        if trigger == "conditions":
+            if side != "BUY":
+                raise ValueError("price conditions are for buys")
+            conditions = normalize_conditions(spec.get("conditions") or {})
         not_before = spec.get("notBefore")
         if trigger == "at":
             hh, mm = str(not_before or "").split(":")
@@ -166,7 +220,7 @@ class StandingOrderService:
             qty=float(qty) if qty else None, budget=float(budget) if budget else None, spend_all=spend_all,
             trigger=trigger,
             not_before=not_before if trigger == "at" else None, expires_on=expires,
-            starts_on=str(starts) if starts else None,
+            starts_on=str(starts) if starts else None, conditions=conditions,
             max_price=float(spec["maxPrice"]) if spec.get("maxPrice") else None,
             min_price=float(spec["minPrice"]) if spec.get("minPrice") else None,
             slippage_pct=float(spec.get("slippagePct", self.s("slippage_pct", 0.5))),
@@ -615,6 +669,8 @@ class StandingOrderService:
         fired, why = self._triggered(row, now)
         if why == "quote is stale" and await self._refresh_quote(row.symbol):
             fired, why = self._triggered(row, now)
+        if not fired and why.startswith(WINDOW_OVER):
+            return await self._finish(row, "expired", why)
         if not fired:
             await self._note_wait(row, why)
             return
@@ -699,6 +755,12 @@ class StandingOrderService:
             return False, f"waiting for {row.starts_on}"
         if not is_us_market_hours(now):
             return False, "market closed"
+        if row.trigger == "conditions":
+            c = row.conditions or {}
+            if (now.hour, now.minute) < _hm(c.get("notBefore", "09:45")):
+                return False, f"waiting for {c.get('notBefore', '09:45')} ET"
+            if (now.hour, now.minute) >= _hm(c.get("until", "15:30")):
+                return False, f"{WINDOW_OVER} ({c.get('until', '15:30')} ET) - no condition met"
         # the clock first: a quote refresh is only worth asking for once the order is due
         if row.trigger == "at" and row.not_before:
             hh, mm = (int(x) for x in row.not_before.split(":"))
@@ -714,6 +776,8 @@ class StandingOrderService:
             return False, "no two-sided quote yet"
         if row.trigger == "listing" and not (q.volume and q.volume > 0 and q.last):
             return False, "waiting for the first regular-session prints"
+        if row.trigger == "conditions":
+            return conditions_met(row.conditions or {}, q, now)
         return True, ""
 
     async def _refresh_quote(self, symbol: str) -> bool:
@@ -909,6 +973,7 @@ class StandingOrderService:
                 "attempts": list(r.attempts or []), "filledQty": r.filled_qty, "avgFillPrice": r.avg_fill_price,
                 "positionId": r.position_id, "armConfirm": confirm_phrase(r.id), "armedBy": r.armed_by or "user",
                 "repairOf": r.repair_of, "spendAll": bool(r.spend_all), "startsOn": r.starts_on,
+                "conditions": r.conditions,
                 "armedAt": r.armed_at.isoformat() if r.armed_at else None,
                 "createdAt": r.created_at.isoformat() if r.created_at else None}
 

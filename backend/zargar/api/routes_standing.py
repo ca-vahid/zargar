@@ -28,6 +28,7 @@ class StandingOrderSpec(BaseModel):
     repairOf: Optional[str] = None
     spendAll: Optional[bool] = None
     startsOn: Optional[str] = None
+    conditions: Optional[dict] = None
 
 
 class PlanSpec(BaseModel):

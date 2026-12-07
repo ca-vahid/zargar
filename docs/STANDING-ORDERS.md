@@ -99,3 +99,11 @@ asks through the app, not only in chat: `python -m zargar.tools.ask_user ask "<q
 Home with its answer buttons, and the answer is read back with `ask_user wait <id>` / `GET /api/questions/<id>`.
 An answer is words on the record (`DeskQuestion` journal events): it never arms, approves or moves anything by
 itself - Claude acts on it under the rules above. `create_plan` also pushes "A plan is waiting for your arm".
+
+## Price conditions (trigger=conditions, 2026-12-06, v0.9.72)
+
+A BUY can wait for the user's price rules instead of a clock: `conditions = {notBefore, until, bandPct, maxUpPct,
+reboundPct}` (defaults 09:45 / 15:30 / 1 / 1 / 2). Judged on every tick from the live quote's move vs the previous
+close (`Quote.prev_close`) and the session low (`Quote.day_low`): inside +-band -> buy; above +maxUp -> wait; below
+-band -> wait while falling, buy once it is `reboundPct` off the session low. Outside the window nothing fires; after
+`until` the order EXPIRES unbought. Pure rule: `standing.conditions_met` (tests/test_standing_conditions.py).
