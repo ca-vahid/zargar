@@ -917,14 +917,16 @@ class Engine:
                         and selftest_day != now_et.strftime("%Y-%m-%d")):
                     selftest_day = now_et.strftime("%Y-%m-%d")
                     problems: list[str] = []
-                    try:
-                        # 5d, not 1d (2026-10-26): at 09:00 ET a "1d" request sometimes returns TODAY's empty
-                        # regular session and failed the test on 10-21 and 10-26 while the feed was fine
-                        bars = await feed.fetch_bars("SPY", tf="1m", range_="5d")
-                        if not bars:
-                            problems.append("REST bar fetch returned nothing")
-                    except Exception as exc:
-                        problems.append(f"REST bar fetch failed: {exc}")
+                    # 2026-12-07: ask ALPACA itself (one tiny REST request with the app's keys), and once more after
+                    # a pause before calling it a failure. The old test fetched its bars through the Yahoo fallback:
+                    # a Yahoo 429 at 09:00 paged "check the Alpaca subscription" while Alpaca was fine.
+                    from .brokers.alpaca import rest_probe
+                    ok, seen = await rest_probe(self.config.alpaca_key_id, self.config.alpaca_secret)
+                    if not ok:
+                        await asyncio.sleep(20)
+                        ok, seen = await rest_probe(self.config.alpaca_key_id, self.config.alpaca_secret)
+                    if not ok:
+                        problems.append(seen)
                     if not alpaca.connected:
                         problems.append("stream not authenticated (409/401 = subscription or keys)")
                     if problems:
@@ -940,7 +942,7 @@ class Engine:
                             with contextlib.suppress(Exception):
                                 await tg.send("\u26a0 " + msg)
                     else:
-                        log.info("pre-open feed self-test passed (REST bars + stream auth)")
+                        log.info("pre-open feed self-test passed (Alpaca REST + stream auth)")
                         with contextlib.suppress(Exception):
                             await self.journal.append("FeedSelfTestPassed", {"feed": "alpaca"})
             except Exception:

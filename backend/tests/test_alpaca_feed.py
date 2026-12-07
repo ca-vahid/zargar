@@ -7,7 +7,9 @@ import asyncio
 
 import pytest
 
-from zargar.brokers.alpaca import AlpacaQuoteFeed, HybridQuoteFeed, is_us_equity, parse_rfc3339_ms
+import httpx
+
+from zargar.brokers.alpaca import AlpacaQuoteFeed, HybridQuoteFeed, is_us_equity, parse_rfc3339_ms, rest_probe
 from zargar.domain import Bar, Quote
 
 
@@ -234,3 +236,28 @@ def test_only_market_data_frames_prove_the_stream_alive():
     assert not is_data_frame({"T": "subscription", "trades": ["SPY"]})
     assert not is_data_frame({"T": "error", "code": 406})
     assert not is_data_frame("noise")
+
+
+async def test_the_rest_probe_asks_alpaca_itself_and_names_what_it_saw():
+    """2026-12-07: a Yahoo 429 made the pre-open self-test page "check the Alpaca subscription"."""
+    seen: list[httpx.Request] = []
+
+    def answering(status: int, body: dict | None = None):
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(status, json=body or {})
+        return httpx.MockTransport(handler)
+
+    assert await rest_probe("k", "s", transport=answering(200, {"bars": []})) == (True, "ok")   # 200 = the keys work
+    assert seen[-1].url.host == "data.alpaca.markets" and seen[-1].url.path == "/v2/stocks/SPY/bars"
+    assert seen[-1].headers["APCA-API-KEY-ID"] == "k"
+    ok, why = await rest_probe("k", "s", transport=answering(403))
+    assert not ok and "subscription" in why and "403" in why
+    ok, why = await rest_probe("k", "s", transport=answering(500))
+    assert not ok and "500" in why
+
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("no route")
+    ok, why = await rest_probe("k", "s", transport=httpx.MockTransport(boom))
+    assert not ok and "unreachable" in why
+    assert await rest_probe("", "") == (False, "no Alpaca keys configured")
