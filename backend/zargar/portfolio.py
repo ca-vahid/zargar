@@ -358,6 +358,13 @@ class PositionKeeper:
                 .where(Event.ts >= day0_dt))).scalars().all()
         row = prev or first
         if row is not None:
+            # 2026-12-06 (Qtrade linked mid-day): a book with no history anchors on TODAY'S first sample, which already
+            # contains every level-set journaled before it - adding those shifts again doubled the anchor (USD book
+            # equity 47,226.72, dayStart 94,453.44 -> "-50% today"). Only shifts AFTER the anchor sample move it.
+            if prev is None:
+                cut = dt.datetime.fromtimestamp(int(row.ts) / 1000, tz=dt.timezone.utc)
+                shifts = [e for e in shifts if e.ts is not None and (e.ts if e.ts.tzinfo else e.ts.replace(
+                    tzinfo=dt.timezone.utc)) > cut]
             shifted = float(row.equity) + sum(
                 float((e.payload or {}).get("delta") or 0.0) for e in shifts)
             self._day_start_equity[key] = shifted
