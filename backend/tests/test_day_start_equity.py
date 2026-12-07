@@ -197,3 +197,25 @@ async def test_level_sets_are_replayed_after_a_restart(engine):
             Event.type == "DayAnchorShifted", Event.portfolio_id == pid))).scalars().one()
     assert ev.payload["delta"] == pytest.approx(-1_600.0)
     assert ev.payload["cashDelta"] == pytest.approx(-1_600.0)
+
+
+@pytest.mark.asyncio
+async def test_a_new_book_does_not_count_its_first_level_set_twice(engine):
+    """2026-12-06 (Qtrade linked on a Sunday): the provisioning sync journaled DayAnchorShifted(+47,226.72) and THEN
+    the first equity sample (47,226.72) was persisted - the anchor added the shift on top of the sample that already
+    held it (94,453.44 -> "-50% today"). Only shifts after a same-day anchor sample move it."""
+    from zargar import events as ev
+    pid = await _book(engine)
+    day0 = _day0_ms()
+    t_shift = dt.datetime.fromtimestamp((day0 + 3600_000) / 1000, tz=dt.timezone.utc)
+    async with engine.sf() as session:
+        session.add(Event(type=ev.DAY_ANCHOR_SHIFTED, portfolio_id=pid, ts=t_shift,
+                          payload={"delta": 47226.72, "source": "snaptrade"}))
+        await session.commit()
+    await _points(engine, pid, [(day0 + 3600_000 + 500, 47226.72)])   # first sample, after the level-set
+    late = dt.datetime.fromtimestamp((day0 + 3 * 3600_000) / 1000, tz=dt.timezone.utc)
+    async with engine.sf() as session:                                 # a later transfer still moves it
+        session.add(Event(type=ev.DAY_ANCHOR_SHIFTED, portfolio_id=pid, ts=late,
+                          payload={"delta": 100.0, "source": "snaptrade"}))
+        await session.commit()
+    assert await engine.positions.day_start_equity(pid) == pytest.approx(47326.72)
