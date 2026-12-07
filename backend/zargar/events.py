@@ -236,3 +236,4 @@ TIP_DEFERRED_STAGE_RECOVERED = "TipDeferredStageRecovered"  # the recovery sweep
 CLOCK_SKEW = "ClockSkew"
 # W3.4: an RTH intake stall escalated through push + Telegram + desk alert (once per stall) and its recovery
 TIP_INTAKE_PAGED = "TipIntakePaged"
+TRADE_CHECK = "TradeCheck"                       # 2026-12-06: odds/news check of a buy - information only, never a gate

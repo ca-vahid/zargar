@@ -4,7 +4,7 @@
 // commit log); every release bumps APP_VERSION here AND in package.json,
 // backend/zargar/__init__.py and backend/pyproject.toml.
 
-export const APP_VERSION = "0.9.74";
+export const APP_VERSION = "0.9.75";
 
 export type ChangeTag = "major" | "new" | "improved" | "fixed" | "security";
 
@@ -17,6 +17,11 @@ export interface Release {
 }
 
 export const CHANGELOG: Release[] = [
+  {version:"0.9.75",date:"2026-12-06",title:"Trade check before you buy",items:[
+    {tag:"new",text:"Trade check: the odds of a buy before it goes in - the chance your stop is hit within the hold (full history and the last 60 days), the likely outcome, how the same entry did in the past, headlines and the next earnings date. A box on the Standing orders page checks any stock"},
+    {tag:"new",text:"Every armed buy shows its trade check on the order card - information only, it never blocks or changes the order"},
+    {tag:"new",text:"Scout checks the odds and the news of every idea before proposing, and records the check on each proposal"},
+  ]},
   {version:"0.9.74",date:"2026-12-06",title:"Newly linked accounts read today right",items:[
     {tag:"fixed",text:"Portfolio: a newly linked broker account no longer counts its first balance twice in today's starting value (Qtrade USD read -50% today and dragged the real-money total to -34%)"},
   ]},

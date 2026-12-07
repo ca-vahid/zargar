@@ -107,3 +107,15 @@ reboundPct}` (defaults 09:45 / 15:30 / 1 / 1 / 2). Judged on every tick from the
 close (`Quote.prev_close`) and the session low (`Quote.day_low`): inside +-band -> buy; above +maxUp -> wait; below
 -band -> wait while falling, buy once it is `reboundPct` off the session low. Outside the window nothing fires; after
 `until` the order EXPIRES unbought. Pure rule: `standing.conditions_met` (tests/test_standing_conditions.py).
+
+## Trade check (2026-12-06, v0.9.75) - information only
+
+Every armed BUY gets a background trade check (`zargar/research/trade_check.py`): 10,000 simulated paths of the
+holding window (`execution.standing_orders.trade_check_days`, default 10) from the stock's own real days - full
+history AND the last 60 sessions - plus the same stop replayed on every past day (entry band = the order's
+`conditions.bandPct`), headlines and the next earnings date. Stored on the row (`tradeCheck`, shown on the card),
+journaled `TradeCheck`; it never changes, delays or blocks the order. On demand: `GET /api/trade-check/{symbol}`
+(the Standing orders page's Trade check box) and `POST /api/standing/{id}/trade-check` (re-run for an open buy).
+Scout's agent has the same check as tools (`odds`, `news`) and records it on every accepted proposal
+(ScoutAgentProposal.tradeCheck) - user decision: information only for ~2 weeks, then judge whether the warnings
+predicted the losers before anything gates on it.
