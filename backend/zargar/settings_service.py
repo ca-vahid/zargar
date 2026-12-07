@@ -118,6 +118,7 @@ DEFAULTS: dict[str, Any] = {
     "mobile.push_subscriptions": [],        # Web Push subscriptions (phones that opted in)
     "mobile.vapid": {},                     # generated VAPID key pair (private PEM + public b64url)
     "mobile.push_kinds": ["alert", "armed", "proposal", "halt"],   # which events push
+    "mobile.push_scope": "attention",       # attention = only what needs the user or touches REAL money | all (push.push_verdict)
     # --- signals / automation ------------------------------------------------
     "signals.default_ttl_minutes": 30,
     "signals.default_sizing_pct": 5.0,      # % of equity per proposal

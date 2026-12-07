@@ -1462,7 +1462,8 @@ class ProposalService:
                 push = getattr(eng, "push", None)
                 if push is not None:
                     with contextlib.suppress(Exception):
-                        await push.send("Tips card needs you", text, url=url, tag=f"card-{row.id}")
+                        await push.send("Tips card needs you", text, url=url, tag=f"card-{row.id}",
+                                        portfolio_id=row.portfolio_id, action=True)
                         sent["push"] = True
                 tg = getattr(eng, "telegram", None)
                 if tg is not None:

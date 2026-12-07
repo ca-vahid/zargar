@@ -19,10 +19,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime as dt
 import json
 import logging
 import re
+import time
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -76,6 +79,55 @@ def channel_for(tag: str | None, level: str = "info") -> str:
     return "alerts"
 
 
+# --- what is worth a buzz (2026-12-06, user: "too noisy - only items that require my attention (live stuff),
+# not practice things") --------------------------------------------------------------------------------------
+# `mobile.push_scope`:
+#   "attention" (default)  the phone hears only (1) something waiting for the user's own action - a question, a
+#                          plan to arm or a card to approve on a real or paper account; (2) what happened to REAL
+#                          money - fills, exits, refusals and failures on a `live` book; (3) the few system events
+#                          that stop trading - kill switch, memory, clock, the IBKR link in market hours.
+#                          Practice and research books, the morning report, feed notices, desk-health pages and
+#                          book-less technique alerts below critical stay in the app (Alerts) and make no sound.
+#   "all"                  every push, as before.
+# Every decision is counted in `PushService.stats` (GET /api/push/policy) so a wrongly silenced kind can be seen.
+ET = ZoneInfo("America/New_York")
+SYSTEM_TAGS = ("halt", "host-memory", "clock-skew", "test")
+QUIET_TAGS = ("desk-morning", "cartel-prep-disabled", "tip-intake-stall")
+DEDUPE_SECONDS = 600
+
+
+def push_verdict(scope: str, *, tag: str | None, level: str, book_kind: str | None, action: bool,
+                 now_et: dt.datetime | None = None) -> tuple[bool, str]:
+    """Pure: should this notification reach the phone? Returns (send, reason)."""
+    if scope == "all":
+        return True, "scope-all"
+    t = (tag or "").lower()
+    lvl = (level or "").lower()
+    if t.startswith("question-"):
+        return True, "question"
+    if book_kind in ("sim", "shadow"):
+        return False, "practice-book"
+    if action:
+        # an action on no book at all is still the user's (nothing else can take it)
+        return True, "needs-you"
+    if book_kind == "live":
+        return True, "real-money"
+    if book_kind == "paper":
+        return False, "paper-book"
+    if t in SYSTEM_TAGS or t.startswith("incident"):
+        return True, "system"
+    if t == "ibkr-link":
+        now_et = now_et or dt.datetime.now(ET)
+        hours = now_et.weekday() < 5 and 4 <= now_et.hour < 20
+        # the gateway's nightly reset and weekend drops are routine; a link lost while markets trade is not
+        return (True, "ibkr-link") if lvl == "critical" and hours else (False, "ibkr-link-routine")
+    if t in QUIET_TAGS:
+        return False, "desk-report"
+    if lvl in ("critical", "error"):
+        return True, "critical"
+    return False, "info"
+
+
 ARMED_EVENTS = {
     "fired": ("⚡ {symbol} fired", "{text}"),
     "position_open": ("● {symbol} position open", "{text}"),
@@ -89,6 +141,8 @@ class PushService:
     def __init__(self, engine) -> None:
         self.engine = engine
         self._tasks: list[asyncio.Task] = []
+        self.stats: dict[str, int] = {}                 # reason -> count since start (sent and silenced)
+        self._recent: dict[tuple[str, str], float] = {}  # (title, body) -> when it last went out
 
     # ------------------------------------------------------------------ keys
     @property
@@ -159,11 +213,42 @@ class PushService:
         return len(self.expo_subscriptions())
 
     # ------------------------------------------------------------------ sending
+    def _book_kind(self, portfolio_id: str | None) -> str | None:
+        if not portfolio_id:
+            return None
+        pf = self.engine.positions.portfolio(str(portfolio_id)) or {}
+        if pf.get("book"):                     # a per-source research book, whatever its kind says
+            return "shadow"
+        return str(pf.get("kind") or "") or None
+
+    def policy(self) -> dict:
+        return {"scope": str(self.engine.settings.get("mobile.push_scope", "attention") or "attention"),
+                "stats": dict(sorted(self.stats.items()))}
+
     async def send(self, title: str, body: str, *, url: str = "/armed", tag: str | None = None,
-                   level: str = "info", channel: str | None = None) -> int:
+                   level: str = "info", channel: str | None = None, portfolio_id: str | None = None,
+                   action: bool = False) -> int:
         """Fan one notification out to every subscription on both transports. Returns how many
         were accepted. Never raises: a transport failure is logged and the other still sends.
-        `channel` (one of CHANNELS) overrides the Android channel derived from tag/level."""
+        `channel` (one of CHANNELS) overrides the Android channel derived from tag/level.
+        `portfolio_id` names the book it is about and `action` says the user must do something:
+        `mobile.push_scope` decides from those whether it is worth a buzz (see push_verdict)."""
+        scope = str(self.engine.settings.get("mobile.push_scope", "attention") or "attention")
+        ok, why = push_verdict(scope, tag=tag, level=level, book_kind=self._book_kind(portfolio_id), action=action)
+        if ok and (tag or "") != "test":
+            now = time.monotonic()
+            key = (title, body[:400])
+            last = self._recent.get(key)
+            if last is not None and now - last < DEDUPE_SECONDS:
+                ok, why = False, "repeat"
+            else:
+                if len(self._recent) > 500:
+                    self._recent = {k: v for k, v in self._recent.items() if now - v < DEDUPE_SECONDS}
+                self._recent[key] = now
+        self.stats[("sent:" if ok else "quiet:") + why] = self.stats.get(("sent:" if ok else "quiet:") + why, 0) + 1
+        if not ok:
+            log.info("push kept quiet (%s): %s", why, title)
+            return 0
         if channel not in CHANNELS:
             channel = channel_for(tag, level)
         results = await asyncio.gather(
@@ -285,14 +370,17 @@ class PushService:
                     if kind == "alert" and self._enabled("alert") and not msg.get("pushed"):
                         await self.send("⚠ Zargar alert", str(msg.get("text") or ""),
                                         url=f"/armed/{msg.get('runId')}" if msg.get("runId") else "/armed",
-                                        tag=f"alert-{msg.get('runId')}", level=str(msg.get("level") or "critical"))
+                                        tag=f"alert-{msg.get('runId')}", level=str(msg.get("level") or "critical"),
+                                        portfolio_id=msg.get("portfolioId"))
                     elif kind == "armed" and msg.get("event") in ARMED_EVENTS and self._enabled("armed"):
                         ap = msg.get("armed") or {}
                         title, body = ARMED_EVENTS[msg["event"]]
                         await self.send(title.format(symbol=ap.get("symbol", "?")),
                                         body.format(text=ap.get("summary") or msg["event"].replace("_", " ")),
                                         url=f"/armed/{ap.get('runId')}", tag=f"armed-{ap.get('runId')}",
-                                        level="critical" if msg["event"] == "exit_failed" else "info")
+                                        level="critical" if msg["event"] == "exit_failed" else "info",
+                                        portfolio_id=(ap.get("config") or {}).get("portfolioId")
+                                        or ap.get("portfolioId") or (ap.get("portfolio") or {}).get("id"))
                 except Exception:
                     log.warning("push technique handler failed", exc_info=True)
 
@@ -303,7 +391,8 @@ class PushService:
                 try:
                     if p.get("status") == "pending" and self._enabled("proposal"):
                         await self.send(f"? Proposal: {p.get('side')} {p.get('qty')} {p.get('symbol')}",
-                                        "waiting for your approval", url="/inbox", tag=f"proposal-{p.get('id')}")
+                                        "waiting for your approval", url="/inbox", tag=f"proposal-{p.get('id')}",
+                                        portfolio_id=p.get("portfolioId"), action=True)
                 except Exception:
                     log.warning("push proposal handler failed", exc_info=True)
 

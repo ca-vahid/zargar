@@ -504,7 +504,7 @@ class StandingOrderService:
                              f"{row.side} {row.qty or ''} {row.symbol} {cap} on {self._name(row.portfolio_id)} "
                              f"({'repair of your armed order' if armed_by.startswith('claude:repair:') else 'delegation'})"
                              f" - {row.plan_name or row.note or ''}".strip(),
-                             key=f"delegated-arm:{row.id}")
+                             key=f"delegated-arm:{row.id}", portfolio_id=row.portfolio_id)
         self.start()
         return self.to_dict(row)
 
@@ -528,7 +528,8 @@ class StandingOrderService:
         # 2026-11-18: a plan that waits for the user's arm says so on their phone (the 11-16 corrected plans sat
         # unarmed and expired because nobody saw them)
         await self._push("A plan is waiting for your arm", f"{name} ({len(made)} order{'s' if len(made) != 1 else ''})",
-                         key=f"drafted:{plan_id}", level="warning")
+                         key=f"drafted:{plan_id}", level="warning",
+                         portfolio_id=str(made[0].get("portfolioId") or ""), action=True)
         return {"planId": plan_id, "planName": name, "armConfirm": confirm_phrase(plan_id), "orders": made}
 
     async def arm_plan(self, plan_id: str, confirm: str) -> dict:
@@ -881,7 +882,7 @@ class StandingOrderService:
         await self._journal(row, "filled", {"orderId": o.id, "qty": fq, "price": o.avg_fill_price,
                                             "totalQty": tot, "avg": round(avg, 4)})
         await self._push(f"{row.side} {fq:g} {row.symbol} filled @ {float(o.avg_fill_price or 0):.2f}",
-                         f"standing order {row.id[:8]}: {tot:g} done so far, avg {avg:.2f}", key=f"fill:{o.id}")
+                         f"standing order {row.id[:8]}: {tot:g} done so far, avg {avg:.2f}", key=f"fill:{o.id}", portfolio_id=row.portfolio_id)
         return row
 
     async def _complete(self, row: StandingOrder) -> None:
@@ -900,7 +901,7 @@ class StandingOrderService:
                 await self._update(row.id, position_id=pos.get("id"))
             except Exception as exc:                            # noqa: BLE001 - the fill stands; exits need attention
                 await self._push(f"{row.symbol}: exits NOT set", f"the buy filled but adopting its exits failed: {exc}",
-                                 key=f"adopt:{row.id}", level="warning")
+                                 key=f"adopt:{row.id}", level="warning", portfolio_id=row.portfolio_id)
                 await self._journal(row, "exits_failed", {"error": str(exc)})
         await self._finish(row, "done", "filled")
 
@@ -914,7 +915,7 @@ class StandingOrderService:
         if tries >= int(self.s("max_attempts", 5)):
             await self._finish(row, "failed", f"refused: {reason}")
         await self._push(f"{row.symbol} order refused", f"{row.side} {row.symbol} ({row.id[:8]}): {reason}",
-                         key=f"refused:{row.id}:{reason[:40]}", level="warning")
+                         key=f"refused:{row.id}:{reason[:40]}", level="warning", portfolio_id=row.portfolio_id)
 
     async def _fail(self, row: StandingOrder, reason: str) -> None:
         with contextlib.suppress(Exception):
@@ -930,7 +931,8 @@ class StandingOrderService:
         await self._push(f"{row.symbol} standing order {status}",
                          f"{row.side} {row.symbol} ({row.id[:8]}): {reason}"
                          + (f" - {row.filled_qty:g} @ {row.avg_fill_price:.2f}" if row.filled_qty else ""),
-                         key=f"finish:{row.id}", level="info" if status == "done" else "warning")
+                         key=f"finish:{row.id}", level="info" if status == "done" else "warning",
+                         portfolio_id=row.portfolio_id)
 
     async def _note_wait(self, row: StandingOrder, why: str) -> None:
         if row.last_error != why:
@@ -953,14 +955,16 @@ class StandingOrderService:
                 "status": row.status, **payload}, aggregate_type="standing_order", aggregate_id=row.id,
                 portfolio_id=row.portfolio_id)
 
-    async def _push(self, title: str, body: str, *, key: str, level: str = "info") -> None:
+    async def _push(self, title: str, body: str, *, key: str, level: str = "info", portfolio_id: str | None = None,
+                    action: bool = False) -> None:
         if key in self._alerted:
             return
         self._alerted.add(key)
         push = getattr(self.engine, "push", None)
         if push is not None:
             with contextlib.suppress(Exception):
-                await push.send(title, body, url="/standing", tag="standing", level=level)
+                await push.send(title, body, url="/standing", tag="standing", level=level,
+                                portfolio_id=portfolio_id, action=action)
 
     @staticmethod
     def to_dict(r: StandingOrder) -> dict:

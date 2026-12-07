@@ -2119,7 +2119,8 @@ class PlanRunner(SessionListener):
                 aggregate_type="technique_run", aggregate_id=ap.run_id, portfolio_id=ap.config.portfolio_id)
         with contextlib.suppress(Exception):
             self.engine.bus.publish(topics.TECHNIQUE, {"kind": "alert", "level": level, "text": f"{ap.symbol}: {text}",
-                                                       "runId": ap.run_id, "symbol": ap.symbol})
+                                                       "runId": ap.run_id, "symbol": ap.symbol,
+                                                       "portfolioId": ap.config.portfolio_id})
         tg = getattr(self.engine, "telegram", None)
         if tg is not None:
             with contextlib.suppress(Exception):
