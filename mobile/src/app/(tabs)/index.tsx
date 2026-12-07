@@ -44,7 +44,7 @@ function MarketLine() {
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }} accessibilityLabel={`${m.title}, ${m.detail}`}>
       <View style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: ink }} />
-      <Txt style={{ fontWeight: '700' }}>{m.title}</Txt>
+      <Txt numberOfLines={1} style={{ fontWeight: '700', flexShrink: 0 }}>{m.title}</Txt>
       {!!m.detail && <Txt v="small" dim numberOfLines={1} style={{ flexShrink: 1 }}>{m.detail}</Txt>}
     </View>
   );
@@ -124,17 +124,25 @@ function BookRow({ book, curve, last, conv }: { book: Portfolio; curve: Point[] 
   }, [curve, book.equity]);
   const eq = conv(book.equity ?? book.cash, book.baseCurrency);
   const move = conv(dayMove(book), book.baseCurrency).value;
+  const t = useTheme();
+  // two lines, so a long account name never squeezes into a narrow column beside the numbers:
+  // the name and what it is worth, then its group, the day's line and the day's move
   return (
-    <Row last={last}
-      onPress={() => { useStore.getState().set({ selectedBook: book.id }); router.navigate('/portfolio'); }}
-      left={book.name} sub={GROUP_LABEL[groupOf(book)]}
-      right={<View style={{ flexDirection: 'row', alignItems: 'center', gap: space.md }}>
-        <Sparkline values={values} up={move == null ? undefined : move >= 0} />
-        <View style={{ alignItems: 'flex-end', minWidth: 96 }}>
-          <Txt num>{money(eq.value, eq.cur)}</Txt>
-          <Delta v="small" value={move} text={`${signedMoney(move, eq.cur)}  ${pct(dayMovePct(book))}`} />
+    <Pressable onPress={() => { useStore.getState().set({ selectedBook: book.id }); router.navigate('/portfolio'); }}
+      accessibilityRole="button" android_ripple={{ color: t.surface3 }}
+      style={{ paddingVertical: space.md, gap: 4, borderBottomWidth: last ? 0 : 0.5, borderBottomColor: t.line }}>
+      <View style={{ flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', gap: space.md }}>
+        <Txt v="head" numberOfLines={1} style={{ flex: 1 }}>{book.name}</Txt>
+        <Txt num style={{ fontWeight: '600' }}>{money(eq.value, eq.cur)}</Txt>
+      </View>
+      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: space.md }}>
+        <Txt v="small" dim>{GROUP_LABEL[groupOf(book)]}</Txt>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.md }}>
+          <Sparkline values={values} width={64} height={22} up={move == null ? undefined : move >= 0} />
+          <Delta v="small" value={move} text={move == null ? 'today not known' : `${signedMoney(move, eq.cur)}  ${pct(dayMovePct(book))}`} />
         </View>
-      </View>} />
+      </View>
+    </Pressable>
   );
 }
 
