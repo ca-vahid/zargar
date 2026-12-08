@@ -340,3 +340,34 @@ could take the agents' 20% cap. Change: the screen lane's per-position cap is mi
 which is 3.33% here (`agent_plan.rolling_position_pct`). It also buys one share when that cap rounds to zero but one
 share fits the risk budget and the cash (`minOneShare`). The scorecard is in R, so this changes the lane's dollars,
 not its verdict. The agent lanes keep 20%.
+
+### 9.11 Trade check: odds and news before a proposal - INFORMATION ONLY (2026-12-06, 0.9.75; user decision)
+
+User goal: decide trades like the 2026-12-07 TQQQ / NVDA buys with evidence ("confirm the strategy, where to get out").
+Built from the free, MIT `day-trader-skill` repo (Jakeschincariol) plus Zargar's own multi-day check:
+
+- **Engine module** `zargar/research/trade_check.py` (pure + `run_check`): 10,000 simulated paths of the holding window
+  from the stock's own real days (a whole day = gap/high/low/close vs the prior close; a day touching stop and target
+  counts stop-first), drawn from the full ~2-year history AND from the last 60 sessions alone (the worse leads - a
+  changed regime is the point: NVDA 12-06 read 9% stop-hit on 2y vs 42% on the last 60 days); a history replay of the
+  same stop on every past day the entry band held; tagged Yahoo headlines; the next earnings date from Scout's calendar.
+- **Agent tools** (`agent.py` TOOLS): `odds` (ticker, stop_pct, horizon_sessions, target_pct; bars strictly before
+  the run day - no look-ahead) and `news` (72h headlines, tagged earnings/analyst/deal/regulatory/macro).
+- **Every accepted proposal records its check** (`ScoutAgentProposal.tradeCheck`: summary, Monte Carlo 2y + recent,
+  history). It changes nothing: the check never refuses, resizes or reprices a proposal.
+- First day (2026-12-07): the Claude lane's SAIC (3.5% stop, 12 sessions) recorded 54% stop-hit odds; the GPT lane's
+  SAIC (4.6% stop, 10 sessions) 40% - exactly the "stop inside daily noise" case the check exists to show.
+
+**Decision rule (preregistered):** information only until the **2026-12-21 review**. Then compare closed agent picks by
+their recorded stop-hit odds (e.g. >=40% vs <40%; recent-regime worse than 2y vs not): stop-out rate, mean R, hit rate,
+with the random-twin lane as the baseline. Only if the high-odds group is clearly worse may the check become a SOFT rule
+(the agent must widen the stop or skip above a threshold) - a user decision, never automatic. If not, it stays
+information.
+
+**Also available (not Scout):** every armed standing-order BUY is checked in the background and shown on its card
+(`execution.standing_orders.trade_check*`, never blocks); the Standing orders page's Trade check box and
+`GET /api/trade-check/{symbol}` check any stock; Claude Code skills in `.claude/skills/` (`/trade-check`,
+`/trader-news`, `/trader-analyst` with the user's SEC contact in the gitignored `trader/config.json`, and the intraday
+`/trader-scanner`, `/trader-entry`, `/trader-exit`, `/trader-timemachine`). Not adopted (2026-12-06): the paid-data
+`claude-trading-skills` (FMP), TradingAgents (multi-agent debate - cost) and Kronos (candle forecasts - no proven edge);
+revisit only after the 12-21 review shows the checks earn their place.

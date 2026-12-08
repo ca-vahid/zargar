@@ -3079,3 +3079,10 @@ non-action events on the paper book, desk-morning, tip-intake-stall, cartel-prep
 critical, and a verbatim repeat within 10 minutes. New push callers MUST pass `portfolio_id` (and `action=True` when
 the user has to do something) - a push with neither is judged on its tag and level alone. Counts by reason:
 `GET /api/push/policy`. Telegram and the in-app Alerts feed are unchanged.
+
+- **2026-12-06 (v0.9.75) trade check is information only.** `zargar/research/trade_check.py` is shared engine code
+  (Scout agent tools + proposal record, standing-order BUY checks, `GET /api/trade-check/{symbol}`). Its result may be
+  shown and journaled (`TradeCheck`, `ScoutAgentProposal.tradeCheck`, `standing_orders.trade_check`) but MUST NOT refuse,
+  delay, resize or reprice any order or proposal until the user decides otherwise after the preregistered 2026-12-21
+  review (docs/techniques/scout/PLAN.md 9.11). The standing-order check runs in a background task: a failure is logged,
+  never raised into the arm path. Knobs: `execution.standing_orders.trade_check`, `_days`, `_default_stop_pct`.
