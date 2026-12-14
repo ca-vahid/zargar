@@ -98,7 +98,7 @@ if (-not $handoff -and -not $Force -and (Test-Path -LiteralPath $receiptPath)) {
   if ($receipt.phase -eq 'verified' -and $receipt.target -eq (git -C $Root rev-parse HEAD).Trim() -and
       ([DateTimeOffset]::UtcNow - [DateTimeOffset]::Parse($receipt.completedAt)).TotalMinutes -lt 5) {
     try { $recentHealth = Invoke-RestMethod http://127.0.0.1:8420/api/health -TimeoutSec 4 } catch { $recentHealth = $null }
-    if ($recentHealth.ok -and $recentHealth.version -eq $receipt.expectedVersion -and (-not $Expect -or $Expect -eq $recentHealth.version)) {
+    if ($recentHealth.ok -and $recentHealth.started -and $recentHealth.build -eq $receipt.target -and $recentHealth.version -eq $receipt.expectedVersion -and (-not $Expect -or $Expect -eq $recentHealth.version)) {
       Write-Host 'This commit was just deployed and is healthy; duplicate restart skipped.'
       exit 0
     }
@@ -149,6 +149,7 @@ if (-not (Acquire-DeployLease)) { Fail "Not safe to restart: another deploy hold
 # a LIVE, unhealthy engine - not an absent one. Its entry pause, inventory and readiness safeguards still apply (the
 # /api/ops endpoints answered throughout the 17:37 incident while /api/health was 500). Only a refused connection /
 # no response means "no process".
+$proofStartedAt = [DateTimeOffset]::UtcNow
 $engineUp = $false; $engineHealthy = $false; $restoration = "skipped-no-baseline"; $inventoryPath = $null
 try { $null = Invoke-RestMethod -Uri "http://127.0.0.1:8420/api/health" -TimeoutSec 4; $engineUp = $true; $engineHealthy = $true }
 catch {
@@ -195,6 +196,29 @@ if ($engineUp) {
   }
 }
 
+$offlineRecovery = $false
+if ($handoff -and $Force -and -not $engineUp) {
+  # An HTTP timeout is not evidence that the previous engine is gone.
+  $matching = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+    $_.Name -match '^python' -and (-not $_.CommandLine -or $_.CommandLine -match 'zargar[.]main')
+  })
+  $listeners = @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
+    Where-Object { $_.Port -eq 8420 })
+  $offlineRecovery = Test-ZargarOfflineRecovery ([bool]$Force) $engineUp $matching.Count $listeners.Count
+  if ($offlineRecovery) { Warn "Cold recovery requested. No inventory baseline exists. Verification remains blocked." }
+}
+if ($handoff -and -not $offlineRecovery) {
+  try {
+    Assert-ZargarInventoryEvidence $stateBefore
+    $inventoryDigest = Get-ZargarFileSha256 $inventoryPath
+    if (-not $inventoryDigest) { throw 'Missing persisted restart inventory.' }
+  } catch {
+    try { $null = Invoke-RestMethod -Uri "http://127.0.0.1:8420/api/ops/quiesce?release=true" -Method Post -TimeoutSec 6 } catch { }
+    Release-DeployLease
+    Fail ("Cannot prove the pre-stop inventory: " + $_.Exception.Message) 2
+  }
+}
+
 # --- -0.5. the TARGET must import the health contract BEFORE the running process is stopped ----------------
 # (2026-09-14: the Ledger merge dropped build_sha; the process restarted on that checkout 10 s before the file was
 # repaired and answered 500 for six minutes - a post-start file rewrite is not a loaded fix)
@@ -207,7 +231,7 @@ if (Test-Path $py) {
   $ErrorActionPreference = $prevEap
   Pop-Location
   if ($probeExit -ne 0) {
-    if (-not $Force) { Release-DeployLease; Fail ("Not safe to restart: the target checkout does not import the health contract - " + (($probe | Out-String).Trim() -replace "`r?`n", " | ")) 8 }
+    if ($offlineRecovery -or -not $Force) { Release-DeployLease; Fail ("Not safe to restart: the target checkout does not import the health contract - " + (($probe | Out-String).Trim() -replace "`r?`n", " | ")) 8 }
     Warn "-Force: restarting a target that FAILS the import probe (override)"
   } else { Step ("Target imports the health contract (backend " + (($probe | Select-Object -Last 1) | Out-String).Trim() + ")") }
 }
@@ -303,15 +327,24 @@ $identity = $null
 try { $identity = Get-Content -LiteralPath (Join-Path $Root 'logs/runtime-identity.json') -Raw | ConvertFrom-Json } catch { $identity = $null }
 if ($handoff) {
   $actualManifest = Get-ZargarArtifactManifest $Root
-  if ($actualManifest.ManifestSha256 -ne $handoff.artifactManifestSha256) {
-    $null = Set-ZargarReceiptPhase $Root 'failed' 'Artifact changed after verified handoff; deployment receipt refused.' $env:ZARGAR_DEPLOY_CALLER
-    $script:restartFinished = $true
-    throw 'Artifact changed after verified handoff; deployment receipt refused.'
+  if ($offlineRecovery) {
+    # The service can run, but a fresh reviewed deployment is still needed.
+    # Leave marks the handoff as pending, writes a terminal failed receipt
+    # and exits nonzero. Never substitute the new inventory for the old one.
+    Leave 6 "Cold start answered health. No pre-start inventory. Deployment remains unverified."
   }
-  if ($identity -and $identity.artifactManifestSha256 -ne $handoff.artifactManifestSha256) {
-    $null = Set-ZargarReceiptPhase $Root 'failed' 'The engine was launched from a different artifact than the handoff; deployment receipt refused.' $env:ZARGAR_DEPLOY_CALLER
+  try {
+    if (-not (Test-Path -LiteralPath $inventoryPath) -or (Get-ZargarFileSha256 $inventoryPath) -ne $inventoryDigest) {
+      throw 'Before-inventory evidence changed or missing.'
+    }
+    $baseline = (Get-Content -LiteralPath $inventoryPath -Raw | ConvertFrom-Json).before
+    $after = Invoke-RestMethod 'http://127.0.0.1:8420/api/ops/state' -TimeoutSec 10
+    Assert-ZargarInventoryEvidence $after
+    Assert-ZargarVerifiedRelease $handoff $h $identity $actualManifest $baseline $restoration $proofStartedAt $Root
+  } catch {
+    $null = Set-ZargarReceiptPhase $Root 'failed' $_.Exception.Message $env:ZARGAR_DEPLOY_CALLER
     $script:restartFinished = $true
-    throw 'The engine was launched from a different artifact than the handoff; deployment receipt refused.'
+    throw
   }
   Write-ZargarReceipt $Root ([pscustomobject]@{ phase='verified'; target=$handoff.target; expectedVersion=$Expect
     artifactManifestSha256=$actualManifest.ManifestSha256; artifactFileCount=$actualManifest.FileCount

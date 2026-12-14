@@ -257,3 +257,47 @@ function Wait-ZargarReceipt([string]$Root, [string]$Target, [int]$TimeoutSeconds
   }
   return $null
 }
+
+
+# A reviewed deployment needs a complete baseline, not merely an HTTP 200.
+function Assert-ZargarInventoryEvidence($State) {
+  if ($null -eq $State -or $State.inventoryError -or -not $State.PSObject.Properties['inventoryError']) {
+    throw 'Missing or failed inventory.'
+  }
+  foreach ($key in 'armed','openTrades','workingEntries','pendingExits','restingOrders','inflightOrders','managedPositions') {
+    if ($State.$key -isnot [array]) { throw ('Missing ID inventory: ' + $key) }
+    foreach ($id in $State.$key) { if (-not ($id -is [string]) -or -not $id.Trim()) { throw 'Invalid inventory ID.' } }
+  }
+  if ($null -eq $State.managedOpen -or $State.managedOpen -ne $State.managedPositions.Count) { throw 'Incomplete managed position IDs.' }
+  if ($State.PSObject.Properties['inventoryComplete']) {
+    if ($State.inventoryComplete -isnot [bool] -or -not $State.inventoryComplete) { throw 'Inventory incomplete.' }
+  } elseif (($State.restingOrders.Count + $State.inflightOrders.Count) -ge 500) {
+    throw 'Legacy inventory may be truncated at 500 orders.'
+  }
+}
+
+function Assert-ZargarVerifiedRelease($Handoff, $Health, $Identity, $Manifest, $Baseline, $Restoration, $StartedAt, $Root) {
+  Assert-ZargarInventoryEvidence $Baseline
+  if ($Restoration -ne 'ok') { throw 'Missing successful inventory restoration.' }
+  if ($Handoff.target -notmatch '^[0-9a-f]{40}$' -or -not $Handoff.expectedVersion -or
+      $Health.ok -isnot [bool] -or -not $Health.ok -or $Health.started -isnot [bool] -or -not $Health.started -or
+      $Health.build -ne $Handoff.target -or $Health.version -ne $Handoff.expectedVersion) {
+    throw 'Health response does not prove the reviewed build and version.'
+  }
+  if (-not $Identity -or $Identity.head -ne $Handoff.target -or $Identity.root -ne $Root -or
+      $Identity.clean -isnot [bool] -or -not $Identity.clean -or -not $Identity.at -or
+      [DateTimeOffset]::Parse($Identity.at) -lt $StartedAt) { throw 'Missing, stale or mismatched launch identity.' }
+  if ($Handoff.artifactManifestSha256 -notmatch '^[0-9a-f]{64}$' -or
+      $Handoff.artifactFileCount -lt 1 -or $Identity.artifactFileCount -ne $Handoff.artifactFileCount -or
+      $Manifest.FileCount -ne $Handoff.artifactFileCount -or $Manifest.ManifestSha256 -ne $Handoff.artifactManifestSha256 -or
+      $Identity.artifactManifestSha256 -ne $Handoff.artifactManifestSha256) { throw 'Artifact proof does not match the reviewed handoff.' }
+}
+
+
+# Emergency availability is distinct from verifying a deployment. Only a
+# confirmed absence permits a forced cold start without the old inventory.
+function Test-ZargarOfflineRecovery($Forced, $Responded, $MatchingProcesses, $PortListeners) {
+  return ($Forced -is [bool] -and $Forced -and $Responded -is [bool] -and -not $Responded -and
+          $MatchingProcesses -is [int] -and $MatchingProcesses -eq 0 -and
+          $PortListeners -is [int] -and $PortListeners -eq 0)
+}

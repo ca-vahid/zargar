@@ -2,8 +2,6 @@
 import asyncio
 from types import SimpleNamespace as NS
 
-import pytest
-
 from zargar.brokers import ibkr as ib_mod
 from zargar.brokers.base import BrokerOrder
 from zargar.domain import OrderSide, OrderType, TimeInForce
@@ -207,6 +205,25 @@ async def test_a_warning_never_rejects_a_working_order():
     await b.stop()
 
 
+async def test_sync_never_combines_different_accounts():
+    fake = FakeIB()
+    b, _ = await _broker(fake)
+    rows = await fake.accountSummaryAsync()
+
+    async def mixed():
+        return rows
+
+    fake.accountSummaryAsync = mixed
+    rows[1].account = "U999"
+    assert await b.account_state() is None
+    rows[1].account = "DU123"
+    positions = fake.positions()
+    positions[0].account = "U999"
+    fake.positions = lambda: positions
+    assert await b.account_state() is None
+    await b.stop()
+
+
 async def test_account_state_reads_usd_cash_and_stock_positions_only():
     fake = FakeIB()
     b, _ = await _broker(fake)
@@ -287,3 +304,47 @@ def test_prices_are_rounded_to_the_tick_in_the_safe_direction():
     assert ib_mod.to_tick(333.449, "down") == 333.44        # a buy limit: never pay more
     assert ib_mod.to_tick(0.12345, "down") == 0.1234
     assert ib_mod.to_tick(25.0, "up") == 25.0
+
+
+async def test_all_group_never_supplies_cash_or_identity():
+    fake = FakeIB()
+    broker, _ = await _broker(fake)
+    broker.expected_account = "DU123"
+    positions = fake.positions()
+    positions[0].account = "DU123"
+    fake.positions = lambda: positions
+    named = NS(account="DU123", tag="NetLiquidation", value="70", currency="USD")
+    grouped = NS(account="All", tag="$LEDGER-CashBalance", value="88000", currency="USD")
+    own = NS(account="DU123", modelCode="", tag="$LEDGER-CashBalance", value="40", currency="USD")
+    summary = [grouped, named]
+    balances = [own, NS(account="DU123", modelCode="model", tag="CashBalance", value="10", currency="USD")]
+
+    async def read():
+        return summary
+
+    fake.accountSummaryAsync = read
+    fake.accountValues = lambda: balances
+    try:
+        state = await broker.account_state()
+        assert state["account"] == "DU123" and state["cashByCurrency"] == {"USD": 40}
+        assert state["settledCash"] is None
+        summary.append(NS(account="DU123", tag="CashBalance", value="40", currency="USD"))
+        assert (await broker.account_state())["cash"] == 40
+        summary.append(NS(account="U777", tag="NetLiquidation", value="1", currency="USD"))
+        assert await broker.account_state() is None
+        summary[:] = [grouped]
+        assert await broker.account_state() is None
+        summary.append(named)
+        balances.append(own)
+        assert await broker.account_state() is None
+        balances.pop()
+        own.account = "U777"
+        assert await broker.account_state() is None
+        own.account = "DU123"
+        own.value = "nan"
+        assert await broker.account_state() is None
+        own.value = "40"
+        fake.managedAccounts = lambda: ["DU123", "U777"]
+        assert await broker.account_state() is None
+    finally:
+        await broker.stop()

@@ -4,10 +4,11 @@ Schedule (ET, weekdays):
   07:00  scout_daily       (P1) EDGAR catch-up + S1/S2 screens + gates -> scout_candidates
   09:00  scout_verdicts    today's entry candidates that pass every pre-entry gate: masked packet, both
                            analyst lanes (budgeted), lane-book entries planned (pending), random twins drawn
-  10:00 .. 11:30 every 15 min  scout_entry_HHMM  the preregistered entry-spread rule (entry.py)
+  10:00 .. 11:30 every 15 min  scout_entry_HHMM  ordinary and limit plans
+  11:45 .. 15:30 every 15 min  scout_limit_HHMM  limit plans only, before the session close
   16:30  scout_report      sync closed positions, after-cost lane P&L, LLM spend -> scout_reports
 
-Research only: entries are BUY limit orders on SHADOW research books (sim executor - `Engine.executor_for`
+Research entries are BUY limit orders on SHADOW research books (sim executor - `Engine.executor_for`
 never returns a broker for kind 'shadow'), every one through `OrderManager.place()` (RiskGate inside);
 the fill is adopted by the shared durable position manager (`engine.position_manager.adopt`) with a
 policy-as-data exit: fixed stop at fill - 2 x daily ATR (judged on the daily close + a resting GTC stop on
@@ -23,6 +24,7 @@ import datetime as dt
 import logging
 import math
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 from sqlalchemy import func, select
@@ -86,6 +88,8 @@ class ScoutDesk:
         self.issuer_facts = self._issuer_facts
         self._budget_stopped: dict[tuple[str, str], bool] = {}
         self.fill_poll_s = 0.25
+        self._entry_lock = asyncio.Lock()
+        self._paper_alert = None
 
     def s(self, key, default=None):
         return self.svc.s(key, default)
@@ -99,14 +103,19 @@ class ScoutDesk:
     def start(self) -> None:
         sch = self.engine.scheduler
         sch.register("scout_verdicts", str(self.s("verdicts_at", "09:00")), self._sched_verdicts)
-        for slot in self.rule().slots():
-            sch.register(f"scout_entry_{slot.replace(':', '')}", slot, self._sched_entries)
+        rule = self.rule()
+        regular = set(rule.slots())
+        limits = replace(rule, end=str(self.s("agent_limit_end", "15:30"))).slots()
+        sch.register("scout_paper_check", "09:45", self.paper_check)
+        for slot in sorted(regular.union(limits)):
+            prefix = "scout_entry_" if slot in regular else "scout_limit_"
+            sch.register(prefix + slot.replace(":", ""), slot, partial(self._sched_entries, slot))
         sch.register("scout_report", str(self.s("report_at", "16:30")), self._sched_report)
 
     def stop(self) -> None:
         sch = self.engine.scheduler
         for name in [j["name"] for j in sch.status()]:
-            if name.startswith("scout_entry_") or name in ("scout_verdicts", "scout_report"):
+            if name.startswith(("scout_entry_", "scout_limit_")) or name in ("scout_verdicts", "scout_report", "scout_paper_check"):
                 sch.unregister(name)
 
     def _on(self) -> bool:
@@ -117,10 +126,48 @@ class ScoutDesk:
             return {"skipped": "off or not a session"}
         return await self.prepare_day()
 
-    async def _sched_entries(self):
-        if not self._on() or not mcal.is_trading_day(dt.datetime.now(ET).date()):
-            return {"skipped": "off or not a session"}
-        return await self.attempt_entries()
+    async def paper_check(self):
+        """One actionable check per session. No private identifiers in notifications."""
+        now = dt.datetime.now(ET)
+        if (not self.s("paper_enabled", False) or not mcal.is_trading_day(now.date())
+                or now.hour * 60 + now.minute >= mcal.session_close_minutes(now.date())):
+            return {"skipped": "paper off or outside session"}
+        pid = self.s("paper_portfolio_id", "")
+        book = self.engine.positions.portfolio(pid) if pid else None
+        async with self.engine.sf() as session:
+            pending = await self._paper_unresolved(session, protected={})
+        if pending:
+            reason = "Paper entries blocked. Review the outstanding positions and orders."
+        elif not book or book.get("kind") != "paper":
+            reason = "Check the designated paper account."
+        elif self.engine.orders.entry_block(book, TECHNIQUE_ID) or self.engine.orders.account_mismatch(pid):
+            reason = "Check the paper gateway and independent routing settings."
+        else:
+            self._paper_alert = None
+            return {"ok": True}
+        key = (now.date(), reason)
+        if self._paper_alert != key:
+            await self.engine.journal.append("ScoutPaperBlocked", {"reason": reason}, portfolio_id=pid or None)
+            if self.engine.push is not None:
+                await self.engine.push.send("Scout paper needs review", reason, url="/techniques/scout/agent",
+                                            tag="scout-paper", action=True, level="warning")
+            self._paper_alert = key
+        return {"ok": False, "reason": reason}
+
+    async def _sched_entries(self, slot: str):
+        # The scheduler can dispatch every missed slot concurrently after a restart.
+        # Recheck the clock inside the lock. Only the current interval may act.
+        async with self._entry_lock:
+            now = dt.datetime.now(ET)
+            if not self._on() or not mcal.is_trading_day(now.date()):
+                return {"skipped": "off or not a session"}
+            minute = now.hour * 60 + now.minute
+            rule = self.rule()
+            if not 0 <= minute - er._minutes(slot) < max(1, rule.step_minutes):
+                return {"skipped": "superseded entry slot"}
+            if minute >= mcal.session_close_minutes(now.date()):
+                return {"skipped": "market closed"}
+            return await self.attempt_entries(now, limits_only=er._minutes(slot) > er._minutes(rule.end))
 
     async def _sched_report(self):
         if not mcal.is_trading_day(dt.datetime.now(ET).date()):
@@ -429,7 +476,7 @@ class ScoutDesk:
             return None                                         # stale: never judged as the live quote
         return {"bid": float(q.bid or 0), "ask": float(q.ask or 0), "ts": int(q.ts or 0)}
 
-    async def attempt_entries(self, now: dt.datetime | None = None) -> dict:
+    async def attempt_entries(self, now: dt.datetime | None = None, *, limits_only: bool = False) -> dict:
         now = (now or dt.datetime.now(ET)).astimezone(ET)
         today = now.date().isoformat()
         rule = self.rule()
@@ -459,11 +506,29 @@ class ScoutDesk:
             # limit was only tried 10:00-11:30 ET on the first day
             plan = (es[0].config or {}).get("plan") or {}
             day_rule, judge_date, carry = rule, es[0].entry_date, False
-            if (plan.get("entry") or {}).get("kind") == "limit":
+            is_limit = (plan.get("entry") or {}).get("kind") == "limit"
+            if limits_only and not is_limit:
+                continue
+            if is_limit:
                 win = er.limit_window(es[0].entry_date, today, int(self.s("agent_limit_sessions", 3)))
                 if win is not None:
                     judge_date, carry = win
-                    day_rule = replace(rule, end=str(self.s("agent_limit_end", "15:30")))
+                    close = mcal.session_close_minutes(now.date())
+                    if now.hour * 60 + now.minute >= close:
+                        continue
+                    # Use the last scheduled slot strictly before an early close.
+                    limit_rule = replace(rule, end=str(self.s("agent_limit_end", "15:30")))
+                    slots = [t for t in limit_rule.slots() if er._minutes(t) < close]
+                    if not slots or now.hour * 60 + now.minute >= er._minutes(slots[-1]) + max(1, rule.step_minutes):
+                        continue
+                    day_rule = replace(rule, end=slots[-1])
+                elif es[0].attempts:
+                    last = es[0].attempts[-1]
+                    why = f"limit_expired: last check {last.get('at')} - {last.get('reason', 'window ended')}"
+                    for e in es:
+                        await self._finish(e.id, status="skipped", reason=why, code="limit_expired")
+                    out["skipped"] += len(es)
+                    continue
             q = await self.quote_of(ticker) if judge_date == today else None
             sp = er.spread_pct((q or {}).get("bid"), (q or {}).get("ask"))
             seen = any(a.get("spreadPct") is not None for a in (es[0].attempts or []))
@@ -553,6 +618,77 @@ class ScoutDesk:
         bars = [b for b in sorted(bars or [], key=lambda b: b.ts) if dt.datetime.fromtimestamp(b.ts / 1000, ET).date() < d]
         return float(_atr(bars, int(self.s("atr_days", 14)))) if len(bars) >= 2 else 0.0
 
+    async def _verified_stop(self, session, entry, position):
+        """A reviewed, externally held lot still uses capacity. No new management or orders."""
+        pid = entry.portfolio_id
+        if (not self.engine._paired or not pid or self.s("paper_portfolio_id", "") != pid
+                or not entry.qty or not entry.stop_price or not entry.order_id
+                or not entry.candidate_id or len(position.legs or []) != 1):
+            return None
+        leg = position.legs[0]
+        if (leg.get("entryOrderId") != entry.order_id or leg.get("qty") != entry.qty
+                or leg.get("symbol") != entry.ticker or leg.get("secType") != "STK"):
+            return None
+        obs = self.engine.paper_observation(pid)
+        if not obs or obs["holdings"].get(entry.ticker) != entry.qty:
+            return None
+        stops = [x for x in obs.get("stops") or [] if x.get("ticker") == entry.ticker]
+        if len(stops) != 1:
+            return None
+        stop = stops[0]
+        if (not stop.get("reference") or not stop.get("ownedStop") or stop.get("status") not in ("PreSubmitted", "Submitted")
+                or stop.get("tif") != "GTC" or stop.get("remaining") != entry.qty
+                or stop.get("price") != entry.stop_price):
+            return None
+        order = await session.get(Order, stop["reference"])
+        if (not order or order.technique != TECHNIQUE_ID or order.portfolio_id != pid
+                or order.status != "ACCEPTED" or order.order_type != "STP" or order.side != "SELL"
+                or order.sec_type != "STK" or order.tif != "GTC" or order.symbol != entry.ticker
+                or order.qty != entry.qty or order.filled_qty or order.stop_price != entry.stop_price
+                or not {"scout:paper", "scout:broker-held", f"candidate:{entry.candidate_id}"}.issubset(order.tags or [])):
+            return None
+        return {"ticker": entry.ticker, "qty": entry.qty, "price": entry.stop_price,
+                "observedAt": obs["syncedAt"], "reference": order.id}
+
+    def _check_carried_stops(self, pid, protected):
+        """Recheck the current Gateway cache after qualification, immediately before submission."""
+        obs = self.engine.paper_observation(pid)
+        stops = self.engine.current_paper_stops(pid)
+        for item in protected.values():
+            symbol = item["ticker"]
+            matches = [s for s in stops or [] if s["ticker"] == symbol]
+            if (not obs or obs["holdings"].get(symbol) != item["qty"] or len(matches) != 1
+                    or not matches[0].get("ownedStop") or matches[0]["reference"] != item["reference"]
+                    or matches[0]["remaining"] != item["qty"] or matches[0]["price"] != item["price"]
+                    or matches[0]["tif"] != "GTC" or matches[0]["status"] not in ("PreSubmitted", "Submitted")):
+                raise ValueError("Paper protection changed. Reconcile existing positions.")
+
+    async def _paper_unresolved(self, session, *, protected=None) -> dict[str, str]:
+        """Release ends supervision, not exposure. Do not invent a sale or free capacity."""
+        pairs = (await session.execute(
+            select(ScoutEntry, ManagedPositionRow)
+            .outerjoin(ManagedPositionRow, ManagedPositionRow.id == ScoutEntry.position_id)
+            .where(ScoutEntry.book == PAPER_LANE, ScoutEntry.status.in_(("entered", "ordering")))
+        )).all()
+        unresolved = {}
+        for entry, position in pairs:
+            if entry.status == "ordering":
+                unresolved[entry.id] = "awaiting final order evidence"
+            elif position is None:
+                unresolved[entry.id] = "missing position"
+            elif (position.technique != TECHNIQUE_ID or position.symbol != entry.ticker
+                  or position.portfolio_id != entry.portfolio_id):
+                unresolved[entry.id] = "position mismatch"
+            elif position.status not in {"open", "closing"}:
+                # Only the paper desk opts in. Live permissions continue to require full reconciliation.
+                if protected is not None and position.status == "released":
+                    verified = await self._verified_stop(session, entry, position)
+                    if verified:
+                        protected[entry.id] = verified
+                        continue
+                unresolved[entry.id] = "exit evidence pending" if position.status == "closed" else position.status
+        return unresolved
+
     async def _enter(self, eid: str, q: dict, sp: float | None, now: dt.datetime) -> str:
         from ...orders import OrderIntent
         async with self.engine.sf() as s:
@@ -565,6 +701,7 @@ class ScoutDesk:
             # a limit filled on a later session keeps the plan's END date (its horizon was cut before earnings)
             plan = {**plan, "horizon": max(1, int(plan["horizon"]) - waited)}
         paper = bool(cfg.get("paper"))
+        protected = {}
         if paper:
             # PLAN 9.10 (user decision 2026-10-27): the ONE configured paper book - never a live book, never another
             # kind; the route can be switched off and every cap is checked before the order
@@ -574,8 +711,12 @@ class ScoutDesk:
                 return await self._finish(eid, status="skipped", code="refused",
                                           reason="refused: the paper route is off or the book is not a paper book")
             async with self.engine.sf() as s:
+                unresolved = await self._paper_unresolved(s, protected=protected)
                 held = (await s.execute(select(func.count()).select_from(ScoutEntry).where(
                     ScoutEntry.book == lane, ScoutEntry.status.in_(("entered", "ordering"))))).scalar_one()
+            if unresolved:
+                return await self._finish(eid, status="skipped", code="reconciliation_required",
+                                          reason="Paper entry blocked until prior holdings are reconciled")
             async with self.engine.sf() as s:
                 same = (await s.execute(select(func.count()).select_from(ScoutEntry).where(
                     ScoutEntry.book == lane, ScoutEntry.ticker == ticker, ScoutEntry.id != eid,
@@ -624,8 +765,15 @@ class ScoutDesk:
                              tags=["scout", f"scout:{lane}"])
         await self._update_entry(eid, status="ordering", spread_pct=sp, atr=a)       # write-ahead
         try:
-            res = await self.engine.orders.place(intent)
+            if protected:
+                res = await self.engine.orders.place(intent, before_submit=lambda: self._check_carried_stops(pid, protected))
+            else:
+                res = await self.engine.orders.place(intent)
         except Exception as exc:                 # noqa: BLE001
+            if paper:
+                await self._update_entry(eid, order_id=getattr(exc, "order_id", None))
+                return await self._finish(eid, status="ordering", code="unknown",
+                                          reason="Paper submission uncertain. Reconcile before retrying.")
             return await self._finish(eid, status="unfilled", reason=f"order failed: {type(exc).__name__}: {exc}", code="error", spread=sp)
         oid = res.get("id")
         await self._update_entry(eid, order_id=oid)
@@ -642,7 +790,19 @@ class ScoutDesk:
         if order is None or order.status != "FILLED":
             with contextlib.suppress(Exception):
                 await self.engine.orders.cancel(oid)
-            return await self._finish(eid, status="unfilled", reason=f"unfilled: limit {limit} not filled within "
+            if paper:
+                order = await self._await_fill(oid, 5.0)
+                if order is None or order.status not in _TERMINAL:
+                    return await self._finish(eid, status="ordering", code="cancel_unknown",
+                                              reason="Paper cancellation unconfirmed. Verify order and fills.")
+                if not order.filled_qty:
+                    return await self._finish(eid, status="unfilled", code="unfilled",
+                                              reason=f"Paper order ended {order.status} without a fill")
+                if not order.avg_fill_price:
+                    return await self._finish(eid, status="ordering", code="fill_unknown",
+                                              reason="Missing broker fill price. Verify execution.")
+            else:
+                return await self._finish(eid, status="unfilled", reason=f"unfilled: limit {limit} not filled within "
                                       f"{float(self.s('entry_fill_wait_s', 30.0)):g}s - cancelled", code="unfilled", spread=sp)
         fill, fq = float(order.avg_fill_price), float(order.filled_qty)
         if plan:
@@ -685,6 +845,78 @@ class ScoutDesk:
             await asyncio.sleep(self.fill_poll_s)
 
     # ------------------------------------------------------------------ accounting
+    async def _settle_carried_stop(self, entry_id):
+        """Only project an existing, fully evidenced broker sale. Never replay cash or send an order."""
+        from ...models import Event, Execution, ExecutionEvidence
+
+        pid = self.s("paper_portfolio_id", "")
+        if not pid or not self.engine._paired:
+            return False
+        async with self.engine.sf() as s, s.begin():
+            e = await s.get(ScoutEntry, entry_id, with_for_update=True)
+            if (not e or e.status != "entered" or e.book != PAPER_LANE or e.portfolio_id != pid
+                    or not e.qty or not e.entry_price or not e.order_id or not e.position_id):
+                return False
+            p = await s.get(ManagedPositionRow, e.position_id, with_for_update=True)
+            if (not p or p.status != "released" or p.portfolio_id != pid or p.technique != TECHNIQUE_ID
+                    or p.symbol != e.ticker or len(p.legs or []) != 1
+                    or p.legs[0].get("entryOrderId") != e.order_id or p.legs[0].get("qty") != e.qty
+                    or p.legs[0].get("symbol") != e.ticker or p.legs[0].get("secType") != "STK"
+                    or any(x.get("filledQty") for x in (p.state or {}).get("exits", []))):
+                return False
+            orders = (await s.scalars(select(Order).where(
+                Order.portfolio_id == pid, Order.symbol == e.ticker, Order.technique == TECHNIQUE_ID,
+                Order.side == "SELL", Order.order_type == "STP", Order.status == "FILLED",
+                Order.sec_type == "STK", Order.tif == "GTC"))).all()
+            tags = {"scout:paper", "scout:broker-held", f"candidate:{e.candidate_id}"}
+            matches = [o for o in orders if tags.issubset(o.tags or [])]
+            if len(matches) != 1:
+                return False
+            stop = matches[0]
+            if stop.qty != e.qty or stop.filled_qty != e.qty or stop.stop_price != e.stop_price:
+                return False
+            fills = (await s.execute(select(Execution, ExecutionEvidence.evidence).outerjoin(
+                ExecutionEvidence, ExecutionEvidence.execution_id == Execution.id).where(
+                Execution.order_id.in_([e.order_id, stop.id])))).all()
+            obs = self.engine.paper_observation(pid)
+            if (not obs or obs.get("stops") is None or obs["holdings"].get(e.ticker, 0) != 0
+                    or any(row["ticker"] == e.ticker for row in obs["stops"])):
+                return False
+            if (not fills or any(not self.engine.matches_paper_execution(pid, proof)
+                    or proof.get("commission") == "unknown" or f.symbol != e.ticker or f.portfolio_id != pid
+                    or f.side != ("BUY" if f.order_id == e.order_id else "SELL")
+                    or not all(math.isfinite(v) for v in (f.qty, f.price, f.commission))
+                    or min(f.qty, f.price) <= 0 for f, proof in fills)):
+                return False
+            buys = [f for f, _ in fills if f.side == "BUY"]
+            sells = [f for f, _ in fills if f.side == "SELL"]
+            if (not buys or not sells or sum(f.qty for f in buys) != e.qty or sum(f.qty for f in sells) != e.qty
+                    or min(f.ts for f in sells) <= max(f.ts for f in buys)):
+                return False
+            closed = max(f.ts for f in sells)
+            if closed > dt.datetime.fromisoformat(obs["syncedAt"]):
+                return False
+            proceeds = sum(f.qty * f.price for f in sells)
+            cost = sum(f.qty * f.price for f in buys)
+            if not math.isclose(cost / e.qty, e.entry_price, abs_tol=0.0001):
+                return False
+            fees = sum(f.commission for f, _ in fills)
+            ms = int(closed.timestamp() * 1000)
+            reason = "Confirmed broker stop fill"
+            record = dict(leg=e.ticker, orderId=stop.id, qty=e.qty, filledQty=e.qty,
+                          price=proceeds/e.qty, status="FILLED", kind="venue_stop", reason=reason, ts=ms, filledTs=ms)
+            p.legs = [{**p.legs[0], "qty": 0}]
+            p.status = "closed"
+            p.state = {**(p.state or {}), "exits": [*(p.state or {}).get("exits", []), record],
+                       "closedMs": ms, "closeReason": reason, "realizedPnl": proceeds-cost, "venueStopQty": 0}
+            e.status, e.exit_price, e.exit_ts, e.exit_reason = "closed", proceeds/e.qty, closed, reason
+            e.gross_pnl, e.fees, e.net_pnl, e.orders_filled = proceeds-cost, fees, proceeds-cost-fees, 2
+            e.reason = reason
+            s.add(Event(type=ev.SCOUT_ENTRY, aggregate_type="scout", aggregate_id=e.candidate_id,
+                        portfolio_id=pid, payload=dict(technique=TECHNIQUE_ID, id=e.id, book=e.book, ticker=e.ticker,
+                        stage="closed", code="broker_stop", reason=reason, positionId=p.id, orderId=stop.id)))
+            return True
+
     async def sync_entries(self) -> int:
         """Entered rows whose managed position closed: exit price, gross/net P&L (after $1 per filled order;
         the half spread is embodied in the ask/bid fills and reported apart, never charged twice)."""
@@ -697,11 +929,21 @@ class ScoutDesk:
         fee = float(self.s("fee_per_order", 1.0))
         for e in rows:
             p = pos.get(e.position_id)
+            if e.book == PAPER_LANE and p and p.status == "released":
+                if await self._settle_carried_stop(e.id):
+                    n += 1
+                continue
             if p is None or p.status != "closed":
+                continue
+            if e.book == PAPER_LANE and (p.technique != TECHNIQUE_ID or p.symbol != e.ticker
+                                         or p.portfolio_id != e.portfolio_id):
                 continue
             st = p.state or {}
             exits = [x for x in st.get("exits") or [] if float(x.get("filledQty") or 0) > 0]
             qty = sum(float(x["filledQty"]) for x in exits)
+            if e.book == PAPER_LANE and (not e.qty or not math.isclose(qty, e.qty)
+                                         or any(not x.get("price") for x in exits)):
+                continue  # A manager status alone does not establish a paper exit.
             px = (sum(float(x["filledQty"]) * float(x.get("price") or 0) for x in exits) / qty) if qty else None
             gross = float(st.get("realizedPnl") or 0.0)
             orders = 1 + len(exits)
@@ -727,11 +969,138 @@ class ScoutDesk:
             return reg
         return float(q.bid) if q.bid and q.bid > 0 else (float(q.last) if q.last else None)
 
+    async def _paper_review(self, session, rows, unresolved):
+        """No order actions. Report observed broker quantities separately from Scout's records."""
+        entries = [r for r in rows if r.id in unresolved]
+        if not entries:
+            return []
+        pid = str(self.s("paper_portfolio_id", "") or "")
+        observation = self.engine.paper_observation(pid)
+        stops = (observation or {}).get("stops")
+        references = [s["reference"] for s in (stops or []) if s.get("reference")]
+        linked = {}
+        if references:
+            linked = {o.id: o for o in (await session.scalars(select(Order).where(
+                Order.id.in_(references), Order.portfolio_id == pid, Order.technique == TECHNIQUE_ID,
+                Order.side == "SELL", Order.order_type.in_(("STP", "STP_LMT"))
+            ))).all()}
+        review = []
+        for entry in entries:
+            observed = observation if entry.portfolio_id == pid else None
+            evidence = []
+            if observed and stops is not None:
+                for stop in stops:
+                    if stop["ticker"] != entry.ticker:
+                        continue
+                    local = linked.get(stop.get("reference"))
+                    status = local.status if local and local.symbol == entry.ticker else None
+                    evidence.append({k: stop[k] for k in ("price", "remaining", "status", "tif")}
+                                    | {"localStatus": status})
+            review.append({"ticker": entry.ticker, "entryDate": entry.entry_date, "qty": entry.qty,
+                           "reason": unresolved[entry.id], "observedAt": observed["syncedAt"] if observed else None,
+                           "brokerQty": observed["holdings"].get(entry.ticker, 0) if observed else None,
+                           "observedStops": evidence if observed and stops is not None else None})
+        return sorted(review, key=lambda item: (item["entryDate"], item["ticker"]))
+
+    async def _paper_results(self, session, rows, *, matched=None):
+        """Price only matched round trips. Never estimate a missing execution or commission."""
+        from ...models import Execution, ExecutionEvidence
+        from collections import Counter, defaultdict
+
+        paper = [r for r in rows if r.book == PAPER_LANE]
+        closed = [r for r in paper if r.status == "closed"]
+        positions = {p.id: p for p in (await session.scalars(select(ManagedPositionRow).where(
+            ManagedPositionRow.id.in_([r.position_id for r in closed])))).all()} if closed else {}
+        pairs = {}
+        for r in closed:
+            pos = positions.get(r.position_id)
+            if not pos or pos.status != "closed" or pos.technique != TECHNIQUE_ID or not r.order_id:
+                continue
+            exits = [x.get("orderId") for x in (pos.state or {}).get("exits", []) if x.get("filledQty")]
+            if exits and all(exits) and pos.symbol == r.ticker and pos.portfolio_id == r.portfolio_id:
+                pairs[r.id] = [r.order_id, *exits]
+        uses = Counter(oid for ids in pairs.values() for oid in ids)
+        fills = defaultdict(list)
+        if uses:
+            query = (select(Execution, ExecutionEvidence.evidence).outerjoin(
+                ExecutionEvidence, ExecutionEvidence.execution_id == Execution.id)
+                .join(Order, Order.id == Execution.order_id)
+                .where(Execution.order_id.in_(list(uses)), Order.technique == TECHNIQUE_ID))
+            for fill, evidence in (await session.execute(query)).all():
+                fills[fill.order_id].append((fill, evidence or {}))
+        results = []
+        for r in closed:
+            ids = pairs.get(r.id, [])
+            if not ids or any(uses[oid] != 1 or not fills[oid] for oid in ids):
+                continue
+            entries = [pair for oid in ids for pair in fills[oid]]
+            if any(x.portfolio_id != r.portfolio_id or x.symbol != r.ticker or x.price <= 0 or x.qty <= 0
+                   or not all(math.isfinite(v) for v in (x.price, x.qty, x.commission))
+                   or x.side != ("BUY" if x.order_id == r.order_id else "SELL")
+                   or not evd.get("venue") or evd.get("commission") == "unknown" or not evd.get("account")
+                   for x, evd in entries):
+                continue
+            if len({(evd["venue"], evd["account"]) for _, evd in entries}) != 1:
+                continue
+            if not all(math.isclose(sum(x.qty for x, _ in entries if x.side == side), r.qty or 0)
+                       for side in ("BUY", "SELL")):
+                continue
+            fees = sum(x.commission for x, _ in entries)
+            pnl = sum(x.price * x.qty * (1 if x.side == "SELL" else -1) for x, _ in entries) - fees
+            if matched is not None:
+                matched[r.id] = (pnl, fees)
+            results.append((max(x.ts for x, _ in entries), pnl, fees))
+        value = peak = drawdown = 0.0
+        for _, net, _ in sorted(results):
+            value += net
+            peak = max(peak, value)
+            drawdown = max(drawdown, peak - value)
+        verified = len(results) == len(closed) and bool(results)
+        sources = {}
+        reasons = Counter()
+        for r in paper:
+            if r.status in ("skipped", "unfilled"):
+                reason = (r.reason or "").lower()
+                if "reconcil" in reason:
+                    reasons["reconciliation"] += 1
+                elif "already holds" in reason:
+                    reasons["capacity"] += 1
+                elif reason.startswith(("limit_expired:", "level_not_reached:")):
+                    reasons["limit"] += 1
+                elif reason.startswith("window_missed:"):
+                    reasons["window"] += 1
+                elif reason.startswith("spread:"):
+                    reasons["spread"] += 1
+                elif r.status == "unfilled":
+                    reasons["unfilled"] += 1
+                else:
+                    reasons["other"] += 1
+            source = (r.config or {}).get("mirrorOf") or "unknown"
+            bucket = sources.setdefault(source, {"plans": 0, "filled": 0})
+            bucket["plans"] += 1
+            bucket["filled"] += int(r.status in ("closed", "entered"))
+        return {"matched": len(results), "closedNet": round(value, 2) if verified else None,
+                "commissions": round(sum(x[2] for x in results), 2) if verified else None,
+                "closedDrawdown": round(drawdown, 2) if verified else None,
+                "wins": sum(x[1] > 0 for x in results), "sources": sources,
+                "lastFill": max((r.entry_ts.isoformat() for r in paper if r.entry_ts), default=None),
+                "firstSession": min((r.entry_date for r in paper), default=None), "skipCounts": dict(reasons),
+                "sessions": len({r.entry_date for r in paper})}
+
     async def lanes(self) -> list[dict]:
         """Per-lane book stats: open/closed trades, after-cost P&L (closed realized + open marked at the bid
         less the entry fee and the exit fee still to pay), hit rate on closed trades."""
         async with self.engine.sf() as s:
             rows = (await s.execute(select(ScoutEntry))).scalars().all()
+            protected = {}
+            unresolved = await self._paper_unresolved(s, protected=protected)
+            matched = {}
+            actual = await self._paper_results(s, rows, matched=matched)
+            paper_review = await self._paper_review(s, rows, unresolved)
+        # Read projection only. Keep unpriced legacy closes explicitly estimated.
+        for entry in rows:
+            if entry.id in matched:
+                entry.net_pnl, entry.fees = matched[entry.id]
         fee = float(self.s("fee_per_order", 1.0))
         books = {p.get("sourceName", "")[len(bk.LANE_SOURCE_PREFIX):]: p for p in self.engine.positions.portfolios()
                  if p.get("kind") == "shadow" and p.get("book") == bk.BOOK_TAG}
@@ -743,7 +1112,8 @@ class ScoutDesk:
         for lane in lanes:
             mine = [r for r in rows if r.book == lane]
             closed = [r for r in mine if r.status == "closed"]
-            open_ = [r for r in mine if r.status == "entered"]
+            open_ = [r for r in mine if r.status == "entered" and r.id not in unresolved]
+            disputed = paper_review if lane == PAPER_LANE else []
             realized = sum(float(r.net_pnl or 0) for r in closed)
             unreal = 0.0
             open_rows = []
@@ -754,13 +1124,17 @@ class ScoutDesk:
                     unreal += u
                 open_rows.append({**entry_dict(r), "mark": m, "openNetPnl": None if u is None else round(u, 2)})
             wins = sum(1 for r in closed if float(r.net_pnl or 0) > 0)
+            incomplete = bool(disputed) or (lane == PAPER_LANE and any(t["mark"] is None for t in open_rows))
             out.append({"lane": lane, "label": "Paper account (agent + screen picks)" if lane == PAPER_LANE
                         else bk.lane_label(lane), "portfolioId": (books.get(lane) or {}).get("id"),
                         "entries": len(mine), "open": len(open_), "closed": len(closed),
                         "skipped": sum(1 for r in mine if r.status in ("skipped", "unfilled")),
-                        "pending": sum(1 for r in mine if r.status in ("pending", "ordering")),
-                        "realizedNet": round(realized, 2), "openNet": round(unreal, 2),
-                        "totalNet": round(realized + unreal, 2),
+                        "pending": sum(1 for r in mine if r.status in ("pending", "ordering") and r.id not in unresolved),
+                        **({"brokerResults": actual, "realizedEstimated": len(matched) != len(closed), "brokerHeld": [
+                            {k: v for k, v in item.items() if k != "reference"} for item in protected.values()]} if lane == PAPER_LANE else {}),
+                        "unresolved": len(disputed), "unresolvedTrades": disputed,
+                        "realizedNet": round(realized, 2), "openNet": None if incomplete else round(unreal, 2),
+                        "totalNet": None if incomplete else round(realized + unreal, 2),
                         "hitRate": round(wins / len(closed), 4) if closed else None,
                         "openTrades": open_rows, "closedTrades": [entry_dict(r) for r in closed][-50:]})
         return out
@@ -812,8 +1186,9 @@ class ScoutDesk:
             "exits": [{"ticker": e["ticker"], "book": e["book"], "exitReason": e["exitReason"], "netPnl": e["netPnl"]}
                       for e in exits_today],
             "closedNow": closed_now,
+            "paperResults": next((l["brokerResults"] for l in lanes if l["lane"] == PAPER_LANE), None),
             "lanes": [{k: l[k] for k in ("lane", "label", "entries", "open", "closed", "realizedNet", "openNet",
-                                         "totalNet", "hitRate")} for l in lanes],
+                                         "totalNet", "hitRate", "unresolved")} for l in lanes],
             "llm": {**spend, "budgetUsd": float(self.s("llm_budget_usd_day", 15.0))},
         }
         agent = getattr(self.svc, "agent", None)

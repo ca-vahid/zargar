@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -298,7 +299,7 @@ def exec_id_for(broker_order_id: str, cum_qty: float) -> str:
 
 class _Tracked:
     __slots__ = ("order_id", "account_id", "broker_order_id", "client_order_id",
-                 "cum", "avg", "accepted_emitted", "cancel_requested")
+                 "cum", "avg", "accepted_emitted", "cancel_requested", "report_lock", "pending_fill")
 
     def __init__(self, order_id: str, account_id: str, client_order_id: str,
                  broker_order_id: str | None = None, cum: float = 0.0):
@@ -308,6 +309,8 @@ class _Tracked:
         self.broker_order_id = broker_order_id
         self.cum = cum
         self.avg = 0.0
+        self.report_lock = asyncio.Lock()
+        self.pending_fill: tuple[ExecReport, float, float, bool] | None = None
         self.accepted_emitted = False
         self.cancel_requested = False
 
@@ -366,6 +369,7 @@ class SnapTradeBroker(Executor):
             t = _Tracked(order.id, account_id, dashed_uuid(order.id),
                          broker_order_id=order.broker_order_id,
                          cum=order.filled_qty or 0.0)
+            t.avg = order.avg_fill_price or 0.0
             t.accepted_emitted = True  # already past SUBMITTED in a prior run
             self._tracked[order.id] = t
 
@@ -676,8 +680,18 @@ class SnapTradeBroker(Executor):
     async def poll_once(self) -> None:
         """One pass over accounts with tracked orders; emits deltas."""
         by_account: dict[str, list[_Tracked]] = {}
-        for t in self._tracked.values():
-            by_account.setdefault(t.account_id, []).append(t)
+        for t in list(self._tracked.values()):
+            if t.pending_fill is not None:
+                # The venue can omit yesterday's terminal row or throttle our
+                # next request. Retry durable delivery before asking it again.
+                async with t.report_lock:
+                    try:
+                        await self._deliver_pending(t)
+                    except Exception:
+                        log.exception("SnapTrade fill retry failed; order retained")
+                        continue
+            if self._tracked.get(t.order_id) is t:
+                by_account.setdefault(t.account_id, []).append(t)
         for account_id, tracked_list in by_account.items():
             if time.monotonic() < self._poll_not_before.get(account_id, 0.0):
                 continue
@@ -730,7 +744,26 @@ class SnapTradeBroker(Executor):
         code = exch.get("code") if isinstance(exch, dict) else None
         return normalize_symbol(str(ticker), code) if ticker else None
 
+    async def _deliver_pending(self, t: _Tracked) -> None:
+        if t.pending_fill is None:
+            return
+        report, cumulative, average, executed = t.pending_fill
+        if self.on_report is None:
+            raise RuntimeError("SnapTrade fill has no receiver")
+        await self.emit(report)
+        # The callback commits the execution. Keep the exact delta and ID on
+        # failure, even if the next poll reports a later cumulative quantity.
+        t.cum, t.avg = cumulative, average
+        t.pending_fill = None
+        if executed and self._tracked.get(t.order_id) is t:
+            self._tracked.pop(t.order_id)
+
     async def _apply_row(self, t: _Tracked, row: dict) -> None:
+        async with t.report_lock:
+            await self._deliver_pending(t)
+            await self._apply_current_row(t, row)
+
+    async def _apply_current_row(self, t: _Tracked, row: dict) -> None:
         if not t.broker_order_id and row.get("brokerage_order_id"):
             t.broker_order_id = str(row["brokerage_order_id"])
             await self._link_broker_order(t.order_id, t.broker_order_id)
@@ -738,35 +771,43 @@ class SnapTradeBroker(Executor):
         if status in _NO_ACTION:
             return
         if status in _WORKING and not t.accepted_emitted:
-            t.accepted_emitted = True
             await self.emit(ExecReport(kind="accepted", order_id=t.order_id))
+            t.accepted_emitted = True
             return
-        cum = float(row.get("filled_quantity") or 0.0)
-        price = float(row.get("execution_price") or 0.0)
+        try:
+            cum = float(row.get("filled_quantity") or 0.0)
+            price = float(row.get("execution_price") or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            log.warning("SnapTrade malformed fill fields; retaining order for reconciliation")
+            return
+        if (not math.isfinite(cum) or cum < 0 or (status == "EXECUTED" and (cum <= 0 or cum < t.cum))
+                or (cum > t.cum + 1e-9 and (not math.isfinite(price) or price <= 0))):
+            log.warning("SnapTrade incomplete execution; retaining order for reconciliation")
+            return
         if cum > t.cum + 1e-9:
             delta = cum - t.cum
             # derive the tranche price from cumulative averages when possible
             fill_price = price
             if t.cum > 0 and price > 0 and t.avg > 0:
-                fill_price = max(0.0, (cum * price - t.cum * t.avg) / delta)
-            t.cum, t.avg = cum, price or t.avg
-            await self.emit(ExecReport(
-                kind="fill", order_id=t.order_id, fill_qty=delta,
-                fill_price=fill_price or price,
-                exec_id=exec_id_for(t.broker_order_id or t.order_id, cum)))
-        if status in ("EXECUTED",):
-            self._tracked.pop(t.order_id, None)
-        elif status in ("CANCELED", "PARTIAL_CANCELED"):
-            self._tracked.pop(t.order_id, None)
-            await self.emit(ExecReport(kind="cancelled", order_id=t.order_id,
-                                       reason=status.lower()))
+                fill_price = (cum * price - t.cum * t.avg) / delta
+                if not math.isfinite(fill_price) or fill_price <= 0:
+                    log.warning("SnapTrade inconsistent cumulative average; retaining prior fill state")
+                    return
+            report = ExecReport(kind="fill", order_id=t.order_id, fill_qty=delta,
+                                fill_price=fill_price or price,
+                                exec_id=exec_id_for(t.broker_order_id or t.order_id, cum))
+            t.pending_fill = (report, cum, price or t.avg, status == "EXECUTED")
+            await self._deliver_pending(t)
+        if status in ("CANCELED", "PARTIAL_CANCELED"):
+            await self.emit(ExecReport(kind="cancelled", order_id=t.order_id, reason=status.lower()))
         elif status in ("REJECTED", "FAILED"):
-            self._tracked.pop(t.order_id, None)
-            await self.emit(ExecReport(kind="rejected", order_id=t.order_id,
-                                       reason=f"broker status {status}"))
+            await self.emit(ExecReport(kind="rejected", order_id=t.order_id, reason=f"broker status {status}"))
         elif status == "EXPIRED":
-            self._tracked.pop(t.order_id, None)
             await self.emit(ExecReport(kind="expired", order_id=t.order_id))
+        elif status != "EXECUTED":
+            return
+        if self._tracked.get(t.order_id) is t:
+            self._tracked.pop(t.order_id)
 
 
 def option_order_body(order: BrokerOrder) -> dict[str, Any]:

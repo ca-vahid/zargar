@@ -66,7 +66,7 @@ def raise_process_priority(level: str | None = None) -> str:
 
 
 def main() -> None:
-    config = get_config()
+    config = get_config().model_copy(update={"scout_tips_only": True})
     # Always keep a rotating file log next to the package: the app usually runs
     # detached/hidden on Windows, and the 2026-08-25 feed outage was
     # undiagnosable because stdout went to a hidden window and nothing else.

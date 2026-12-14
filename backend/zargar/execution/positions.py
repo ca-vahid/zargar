@@ -1367,11 +1367,34 @@ class PositionManager:
         if p.status == "closing" and any(x.get("orderId") and x.get("status") not in self._EXIT_DEAD + ("FILLED",)
                                          for x in p.exits):
             raise ValueError("an exit order is still live - cancel it first")
+        real = self._real_book(p)
+        if real:
+            if p.status == "closing" or p.id in self._stop_replace_pending:
+                raise ValueError("An exit or stop replacement is in progress. Verify it before releasing.")
+            if any(owner == p.id for owner in self._retired_stops.values()) or await self._stale_own_stops(p):
+                raise ValueError("A previous stop is unresolved. Reconcile the broker orders first.")
+            if p.venue_stop_order_id:
+                issue = self.engine.orders.account_mismatch(p.portfolio_id)
+                if issue:
+                    raise ValueError(f"Release blocked. {issue}")
         stop_id, p.venue_stop_order_id = p.venue_stop_order_id, None
         if stop_id:
-            self._retired_stops[stop_id] = p.id
-            with contextlib.suppress(Exception):
-                await self.engine.orders.cancel(stop_id)
+            if real:
+                # A disconnected executor cannot prove that a GTC stop disappeared.
+                # A late fill remains owned by this position while the request is pending.
+                status = await self._cancel_stop_confirmed(p, stop_id)
+                if status not in ("CANCELLED", "EXPIRED") or p.status == "closed":
+                    if status == "PENDING" and p.status != "closed":
+                        self._retired_stops.pop(stop_id, None)
+                        p.venue_stop_order_id = stop_id
+                        await self._persist(p)
+                    await self._alert(p, "Release deferred. Verify stop cancellation and fills at the broker.",
+                                      level="warning", stage="release")
+                    raise ValueError(f"Stop status {status}. Position not released.")
+            else:
+                self._retired_stops[stop_id] = p.id
+                with contextlib.suppress(Exception):
+                    await self.engine.orders.cancel(stop_id)
         p.status = "released"
         self._breaches = {k: v for k, v in self._breaches.items() if k[0] != p.id}
         self._log(p, "released", reason)

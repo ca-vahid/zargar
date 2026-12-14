@@ -77,20 +77,28 @@ async def liveness(eng, *, base: Path | None = None, now: dt.datetime | None = N
         state = "stalled" if reasons else "live"
     # mirror watermarks per watched tips channel (last received vs last posted)
     channels: list[dict] = []
+    delayed = False
     try:
         from sqlalchemy import func, select
         from ...models import DiscordMessage
         watch = list(eng.settings.get("techniques.tip.discord.watch") or [])
         ids = [str(w.get("id") or w.get("channelId") or "") for w in watch if isinstance(w, dict)]
         async with eng.sf() as session:
-            rows = (await session.execute(
-                select(DiscordMessage.channel_id, DiscordMessage.source_name,
-                       func.max(DiscordMessage.posted_at), func.max(DiscordMessage.received_at),
-                       func.max(DiscordMessage.received_at - DiscordMessage.posted_at))
-                .where(DiscordMessage.received_at > now - dt.timedelta(hours=24))
-                .group_by(DiscordMessage.channel_id, DiscordMessage.source_name))).all()
+            # Independent maxima can pair two different messages after a backlog.
+            d = DiscordMessage
+            recent = select(d.channel_id, d.source_name, d.posted_at, d.received_at,
+                func.max(d.received_at - d.posted_at).over(partition_by=d.channel_id).label("worst"),
+                func.row_number().over(partition_by=d.channel_id,
+                    order_by=(d.received_at.desc(), d.id.desc())).label("rank")
+            ).where(d.received_at > now - dt.timedelta(hours=24)).subquery()
+            rows = (await session.execute(select(recent.c.channel_id, recent.c.source_name,
+                recent.c.posted_at, recent.c.received_at, recent.c.worst).where(recent.c.rank == 1))).all()
         for cid, source, posted, received, worst in rows:
             lag = (received - posted).total_seconds() if received and posted else None
+            # Silence is not proof of recovery. Keep the latest watched
+            # delivery delayed until superseded or outside the 24-hour sample.
+            if str(cid) in ids and lag is not None and lag > 900 and received <= now:
+                delayed = True
             channels.append({"channelId": str(cid), "source": source, "watched": str(cid) in ids,
                              "lastPostedAt": posted.isoformat() if posted else None,
                              "lastReceivedAt": received.isoformat() if received else None,
@@ -105,7 +113,11 @@ async def liveness(eng, *, base: Path | None = None, now: dt.datetime | None = N
     except Exception as exc:
         reasons.append(f"mirror watermarks unavailable: {exc}")
     ok = not reasons
-    return {"ok": ok, "state": ("live" if ok else (state if st is None else "stalled")),
+    # A timely subsequent message clears active delay. Retain the historical
+    # warning without paging the stalled-connection monitor for an old incident.
+    if delayed and ok:
+        warnings.insert(0, "The latest delivery on a watched channel arrived over 15 minutes late.")
+    return {"ok": ok, "state": (("delayed" if delayed else "live") if ok else (state if st is None else "stalled")),
             "reasons": reasons, "warnings": warnings, "gateway": gw, "channels": channels,
             "checkedAt": now.isoformat()}
 

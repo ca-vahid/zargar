@@ -6,6 +6,9 @@ multiplier.
 """
 from __future__ import annotations
 
+import asyncio
+import logging
+from collections import defaultdict
 import datetime as dt
 from zoneinfo import ZoneInfo
 
@@ -23,6 +26,15 @@ from .models import BrokerageAccount, EquityPoint, Event, Portfolio, Position
 from .options import occ
 
 ET = ZoneInfo("America/New_York")
+log = logging.getLogger(__name__)
+
+
+def publish_committed(send, *args):
+    """Notification failures must not turn a committed fill into a delivery retry."""
+    try:
+        return send(*args)
+    except Exception:
+        log.exception("Post-commit notification failed. Refresh from the durable ledger.")
 
 
 def _mult(sec_type: str) -> float:
@@ -67,6 +79,7 @@ class PositionKeeper:
         self._journal = journal
         self._quotes = quotes
         self.fx = FxService(quotes)
+        self.write_locks = defaultdict(asyncio.Lock)  # serialize fills and broker sync per book
         self._portfolios: dict[str, dict] = {}
         self._positions: dict[tuple[str, str, str], dict] = {}
         self._day_start_equity: dict[tuple[str, str], float] = {}  # (pid, ET date) -> equity
@@ -396,14 +409,29 @@ class PositionKeeper:
         price: float,
         commission: float,
     ) -> dict:
+        # Standalone settlements also use the same commit-before-publish contract.
+        async with self.write_locks[portfolio_id], self._sf() as session:
+            change = await self.stage_fill(session, portfolio_id, symbol, sec_type, side, qty, price, commission)
+            await session.commit()
+            return self.apply_committed_fill(change)
+
+    async def stage_fill(self, session, portfolio_id, symbol, sec_type, side, qty, price, commission):
+        """Compute on a detached copy and stage both projections in the execution transaction."""
+        pf_row = await session.get(Portfolio, portfolio_id, with_for_update=True)
+        if pf_row is None or portfolio_id not in self._portfolios:
+            raise ValueError("Fill has no loaded portfolio")
+        row = await session.scalar(select(Position).where(
+            Position.portfolio_id == portfolio_id, Position.symbol == symbol,
+            Position.sec_type == sec_type).with_for_update())
         mult = _mult(sec_type)
         signed = qty if side == "BUY" else -qty
         key = (portfolio_id, symbol, sec_type)
-        pos = self._positions.get(key) or {
+        pos = dict(self._positions.get(key) or {
             "portfolioId": portfolio_id, "symbol": symbol, "secType": sec_type,
-            "qty": 0.0, "avgCost": 0.0, "realizedPnl": 0.0,
             "currency": currency_for_symbol(symbol),
-        }
+        })
+        pos.update(qty=row.qty if row else 0.0, avgCost=row.avg_cost if row else 0.0,
+                   realizedPnl=row.realized_pnl if row else 0.0)
         old_qty, avg = pos["qty"], pos["avgCost"]
         realized_delta = 0.0
 
@@ -424,53 +452,38 @@ class PositionKeeper:
             else:
                 pos["qty"], pos["avgCost"] = new_qty, price  # crossed through flat
         pos["feesPaid"] = pos.get("feesPaid", 0.0) + commission
-        self._positions[key] = pos
-
-        pf = self._portfolios.get(portfolio_id)
-        if pf is not None:
-            pf["cash"] -= signed * price * mult
-            pf["cash"] -= commission
-
-        async with self._sf() as session:
-            row = (await session.execute(
-                select(Position).where(
-                    Position.portfolio_id == portfolio_id,
-                    Position.symbol == symbol,
-                    Position.sec_type == sec_type,
-                ))).scalar_one_or_none()
-            if row is None:
-                row = Position(portfolio_id=portfolio_id, symbol=symbol, sec_type=sec_type)
-                session.add(row)
-            row.qty = pos["qty"]
-            row.avg_cost = pos["avgCost"]
-            row.realized_pnl = pos["realizedPnl"]
-            pf_row = await session.get(Portfolio, portfolio_id)
-            if pf_row is not None and pf is not None:
-                pf_row.cash = pf["cash"]
-            await session.commit()
-
-        enriched = self._enrich(pos)
-        await self._journal.append(
-            ev.POSITION_UPDATED,
+        if row is None:
+            row = Position(portfolio_id=portfolio_id, symbol=symbol, sec_type=sec_type)
+            session.add(row)
+        row.qty, row.avg_cost, row.realized_pnl = pos["qty"], pos["avgCost"], pos["realizedPnl"]
+        pf_row.cash -= signed * price * mult + commission
+        evt = self._journal.stage(session, ev.POSITION_UPDATED,
             {"symbol": symbol, "qty": pos["qty"], "avgCost": round(pos["avgCost"], 4),
              "realizedDelta": round(realized_delta, 2), "commission": commission},
-            aggregate_type="position", aggregate_id=f"{portfolio_id}:{symbol}",
-            portfolio_id=portfolio_id,
-        )
-        self._bus.publish(topics.POSITIONS, enriched)
-        if pf is not None:
-            self._bus.publish(topics.PORTFOLIO, {
-                "portfolioId": portfolio_id, "cash": round(pf["cash"], 2), "ts": now_ms()})
+            aggregate_type="position", aggregate_id=f"{portfolio_id}:{symbol}", portfolio_id=portfolio_id)
+        return key, pos, pf_row.cash, evt
+
+    def apply_committed_fill(self, change):
+        key, pos, cash, _ = change
+        self._positions[key] = pos
+        self._portfolios[key[0]]["cash"] = cash
+        return publish_committed(self.publish_fill, change) or dict(pos)
+
+    def publish_fill(self, change):
+        key, pos, cash, evt = change
+        publish_committed(self._journal.publish, evt)
+        enriched = self._enrich(pos)
+        publish_committed(self._bus.publish, topics.POSITIONS, enriched)
+        publish_committed(self._bus.publish, topics.PORTFOLIO,
+                          {"portfolioId": key[0], "cash": round(cash, 2), "ts": now_ms()})
         return enriched
 
-    async def sync_portfolio_state(
-        self,
-        pid: str,
-        *,
-        cash: float,
-        positions: list[dict],  # [{symbol, secType, qty, avgCost}]
-        source: str = "snaptrade",
-    ) -> dict:
+    async def sync_portfolio_state(self, pid: str, *, cash: float, positions: list[dict],
+                                   source: str = "snaptrade") -> dict:
+        async with self.write_locks[pid]:
+            return await self._sync_locked(pid, cash=cash, positions=positions, source=source)
+
+    async def _sync_locked(self, pid, *, cash, positions, source):
         """Authoritative broker-state overwrite (used by brokerage sync).
 
         Preserves accumulated realizedPnl on surviving keys, zeroes symbols the

@@ -24,7 +24,7 @@ import { ResearchBadge } from "../components/ResearchBadge";
 const KIND_LABEL: Record<string, string> = {
   live: "Live", paper: "Paper", sim: "Practice", shadow: "Shadow",
 };
-const REAL_KINDS = new Set(["live", "paper"]);
+const REAL_KINDS = new Set(["live"]);
 
 function PortfolioCard({
   portfolio,
@@ -67,7 +67,7 @@ function PortfolioCard({
             </span>
           )}
         </div>
-        {!REAL_KINDS.has(p.kind) && p.startingCash > 0 && (
+        {!REAL_KINDS.has(p.kind) && p.kind !== "paper" && p.startingCash > 0 && (
           <div className={pnl >= 0 ? "pos" : "neg"} style={{ fontSize: "var(--fs-2)" }}>
             {fmtSigned(pnl)} since start
           </div>
@@ -798,7 +798,7 @@ export function PortfoliosPage() {
   // trading books (Practice sim) get full cards; per-source shadow scorecard
   // books are research instruments and live in their own compact panel
   const practiceMain = useMemo(
-    () => practiceCards.filter((p) => p.kind !== "shadow"), [practiceCards]);
+    () => practiceCards.filter((p) => p.kind === "sim"), [practiceCards]);
   const shadowBooks = useMemo(
     () => practiceCards.filter((p) => p.kind === "shadow"), [practiceCards]);
   const showPractice = mode !== "live"; // live board = real money only
@@ -955,6 +955,15 @@ export function PortfoliosPage() {
 
       {showPractice && (
         <>
+          {practiceCards.some(p => p.kind === "paper") && <>
+            <div className="section-head">Broker paper account <span className="status-pill dim">paper money</span></div>
+            <div className="settings-grid mb">
+              {practiceCards.filter(p => p.kind === "paper").map(p => (
+                <PortfolioCard key={p.id} portfolio={p} positions={byPortfolio[p.id] ?? []}
+                  visible={!hidden[p.id]} onToggle={(v) => toggleVisible(p.id, v)} />
+              ))}
+            </div>
+          </>}
           <div className="section-head">
             Practice environment <span className="status-pill dim">simulated fills</span>
           </div>

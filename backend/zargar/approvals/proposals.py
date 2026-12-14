@@ -386,14 +386,20 @@ class ProposalService:
         eng = self.engine
         if pf.get("kind") not in ("live", "paper") or pf.get("venue") == "snaptrade":
             return 0.0
-        if str(eng.settings.get("ibkr.portfolio_id", "") or "") != pid:
+        paper = getattr(eng, "_paired", False) and pf.get("kind") == "paper"
+        binding = "ibkr.paper_portfolio_id" if paper else "ibkr.portfolio_id"
+        if str(eng.settings.get(binding, "") or "") != pid:
             return 0.0
-        since = getattr(eng, "ibkr_synced_at", None)
+        if getattr(eng, "_paired", False):
+            since, settled, _ = eng._gateway_snapshots.get(paper, (None, False, None))
+        else:
+            since = getattr(eng, "ibkr_synced_at", None)
+            settled = getattr(eng, "ibkr_settled_known", False)
         from zoneinfo import ZoneInfo
 
         from ..models import Execution
         q = select(Execution).where(Execution.portfolio_id == pid, Execution.side == "SELL")
-        if since is not None and getattr(eng, "ibkr_settled_known", False):
+        if since is not None and settled:
             q = q.where(Execution.ts > since)
         else:
             # review (2026-10-04): IBKR reported no SettledCash for this account - the sync's cash includes today's

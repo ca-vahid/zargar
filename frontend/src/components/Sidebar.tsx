@@ -1,7 +1,7 @@
 import { type ReactNode } from "react";
 import { useStore, type Page } from "../store";
 import type React from "react";
-import { retiredLast, useTechniques } from "../lib/techniques";
+import { useTechniques } from "../lib/techniques";
 import {
   IconArmed,
   IconChevron,
@@ -32,10 +32,8 @@ const PAGES: { key: Page; label: string; icon: ReactNode }[] = [
   { key: "settings", label: "Settings", icon: <IconSettings /> },
 ];
 
-// the desk's order for the technique family (user 2026-09-04): Tips, Team2, EM, Flow — and the short
-// sidebar name for each; anything the registry adds later lands after these in registry order
-// 2026-09-07 (user): Options Cartel joins the trading techniques; Flow is context-only (no book) and sits last
-const TECHNIQUE_ORDER: Record<string, number> = { inbox: 0, team2: 1, technique: 2, options_cartel: 3, flow: 4 };
+// Active techniques lead, with any new registry items following them.
+const TECHNIQUE_ORDER: Record<string, number> = { scout: 0, inbox: 1 };
 const TECHNIQUE_SHORT: Record<string, string> = { enhanced_market: "EM" };
 
 /** A click ripple from where the pointer landed — pure CSS animation, removed when it ends. */
@@ -54,7 +52,8 @@ function ripple(e: React.MouseEvent<HTMLButtonElement>) {
 
 export function Sidebar({ collapsed: navCollapsed = false, onToggleCollapse }: { collapsed?: boolean; onToggleCollapse?: () => void } = {}) {
   const registry = useTechniques();
-  const techniques = retiredLast([...registry].sort((a, b) => (TECHNIQUE_ORDER[a.page] ?? 99) - (TECHNIQUE_ORDER[b.page] ?? 99)));
+  const techniques = registry.filter(t => !t.retired)
+    .sort((a, b) => (TECHNIQUE_ORDER[a.page] ?? 99) - (TECHNIQUE_ORDER[b.page] ?? 99));
   const page = useStore((s) => s.page);
   const setPage = useStore((s) => s.setPage);
   const pending = useStore((s) => s.proposals.length);
@@ -79,18 +78,17 @@ export function Sidebar({ collapsed: navCollapsed = false, onToggleCollapse }: {
             className={isActive(p.key) ? "active" : ""}
             title={navCollapsed ? p.label : undefined}
             aria-current={page === p.key ? "page" : undefined}
-            onClick={(e) => { ripple(e); setPage(p.key); }}
+            onClick={(e) => { ripple(e); setPage(p.key === "technique" ? (techniques[0]?.page ?? "inbox") as Page : p.key); }}
           >
             {p.icon} <span className="nav-label">{p.label}</span>
             {p.key === "armed" && armedCount > 0 && <span className="badge ok">{armedCount}</span>}
           </button>
         )).flatMap((btn, i) => PAGES[i].key === "technique" ? [btn, ...techniques.map((t) => (
           // techniques are a family: each registered one is a sub-item under "Techniques"
-          <button key={`technique-${t.id}`} className={`nav-sub ${page === t.page ? "active" : ""} ${t.retired ? "retired" : ""}`}
-            title={navCollapsed ? (t.retired ? `${t.label} (retired)` : t.label) : (t.retired ? "Retired: switched off, records kept" : undefined)}
+          <button key={`technique-${t.id}`} className={`nav-sub ${page === t.page ? "active" : ""}`}
+            title={navCollapsed ? t.label : undefined}
             onClick={(e) => { ripple(e); setPage(t.page as Page); }}>
             <span className="nav-sub-dot" aria-hidden="true" /> <span className="nav-label">{TECHNIQUE_SHORT[t.id] ?? t.label}</span>
-            {t.retired && <span className="nav-retired">retired</span>}
             {t.page === "inbox" && pending > 0 && <span className="badge">{pending}</span>}
           </button>
         ))] : [btn])}

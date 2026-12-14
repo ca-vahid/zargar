@@ -36,6 +36,7 @@ fs.mkdirSync(OUT, { recursive: true });
 
 const ROUTES = ["/armed", "/armed/attention", "/trade", "/inbox", "/portfolios", "/", "/options",
   "/watchlists", "/ledger", "/journal", "/settings", "/technique",
+  "/techniques/scout/agent", "/techniques/scout/lanes", "/techniques/tips",
   "/techniques/options-cartel", "/techniques/options-cartel/armed", "/techniques/options-cartel/history",
   "/techniques/options-cartel/validation", "/techniques/options-cartel/settings", "/techniques/options-cartel/method"];
 const MATRIX = [
@@ -64,11 +65,16 @@ const AUDIT = `(() => {
     zoomInputs: zoomInputs.slice(0, 25), zoomInputCount: zoomInputs.length, titled: titled.slice(0, 25), tables };
 })()`;
 
-const browser = await chromium.launch();
+const browser = await chromium.launch(process.env.MOBILE_AUDIT_CHANNEL
+  ? { channel: process.env.MOBILE_AUDIT_CHANNEL } : {});
 const results = {};
 let failures = 0;
 for (const m of MATRIX) {
   const ctx = await browser.newContext({ ...m.device, locale: "en-US", timezoneId: "America/New_York" });
+  if (process.env.MOBILE_AUDIT_PREVIEW === "1") {
+    if (BASE !== "http://127.0.0.1:8421" || SESSION) throw new Error("Expected the isolated, unsigned preview");
+    await ctx.route("**/*", route => new URL(route.request().url()).origin === BASE ? route.continue() : route.abort());
+  }
   if (SESSION) await ctx.addCookies([{ name: "zargar_session", value: SESSION, url: BASE }]);
   const page = await ctx.newPage();
   for (const route of REQUESTED_ROUTES ?? m.routes ?? ROUTES) {
@@ -79,6 +85,11 @@ for (const m of MATRIX) {
       // network never goes idle and the audit would flake on live systems
       await page.goto(BASE + route, { waitUntil: "domcontentloaded", timeout: 30000 });
       await page.waitForTimeout(3500);
+      if (process.env.MOBILE_AUDIT_PREVIEW === "1") {
+        await page.locator(".review-only").waitFor({timeout: 5000});
+        if (route === "/techniques/scout/agent") await page.locator(".scout-paper").waitFor({timeout: 5000});
+        if (route === "/techniques/tips") await page.locator(".delivery-strip").waitFor({timeout: 5000});
+      }
       if (CARTEL_PLAN && route === "/techniques/options-cartel/plans") {
         const response = await page.request.get(`${BASE}/api/options-cartel/runs/${encodeURIComponent(CARTEL_PLAN)}`);
         if (!response.ok()) throw new Error("Cartel audit fixture is unavailable");

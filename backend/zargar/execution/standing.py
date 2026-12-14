@@ -160,6 +160,7 @@ class StandingOrderService:
         self._alerted: set[str] = set()
         self._refreshed_at: dict[str, float] = {}
         self._watched: set[str] = set()
+        self._cancel_retry: dict[str, float] = {}
 
     # ------------------------------------------------------------------ settings
     def s(self, key: str, default):
@@ -476,7 +477,7 @@ class StandingOrderService:
 
     # ------------------------------------------------------------------ arming
     async def arm(self, oid: str, confirm: str, *, armed_by: str | None = None) -> dict:
-        """`armed_by` is internal only (repairs): the routes never pass it."""
+        """Internal callers identify repairs or a separately authorized one-shot Scout grant."""
         armed_by = armed_by or "user"
         async with self.engine.sf() as session:
             row = await session.get(StandingOrder, oid)
@@ -484,7 +485,12 @@ class StandingOrderService:
                 raise ValueError("no such standing order")
             if row.status != "draft":
                 raise ValueError(f"only a draft can be armed (this one is {row.status})")
-            if confirm.strip().startswith("DELEGATED "):
+            if armed_by.startswith("scout:"):
+                # The standing-order confirmation phrase belongs to manual arms.
+                # Scout must present a matching server-side grant, never a generated phrase.
+                row.armed_by = armed_by
+                self.engine.scout_permission.validate(row)
+            elif confirm.strip().startswith("DELEGATED "):
                 armed_by = await self._check_delegated(row, confirm)
             elif confirm.strip() != confirm_phrase(row.id):
                 raise ValueError(f"type '{confirm_phrase(row.id)}' to arm this order")
@@ -498,7 +504,11 @@ class StandingOrderService:
         with contextlib.suppress(Exception):
             await self.engine.ensure_symbol(row.symbol)
         await self._journal(row, "armed", {"armedBy": armed_by})
-        if armed_by != "user":
+        if armed_by.startswith("scout:"):
+            await self._push(f"Scout armed one share of {row.symbol}",
+                             f"Real account · limit {row.max_price:.2f} USD. Review in Standing orders.",
+                             key=f"scout-arm:{row.id}", portfolio_id=row.portfolio_id)
+        elif armed_by != "user":
             cap = row.budget or (f"<= {row.max_price}" if row.max_price else "")
             await self._push(f"Claude armed: {row.side} {row.symbol}",
                              f"{row.side} {row.qty or ''} {row.symbol} {cap} on {self._name(row.portfolio_id)} "
@@ -596,8 +606,10 @@ class StandingOrderService:
                 raise ValueError("no such standing order")
             if row.status != "armed":
                 raise ValueError(f"only an armed order waiting for its trigger can be disarmed (this one is {row.status})")
-            row.status = "draft"
+            row.status = "cancelled" if (row.armed_by or "").startswith("scout:") else "draft"
             await session.commit()
+        if (row.armed_by or "").startswith("scout:"):
+            await self.engine.scout_permission.revoke(order_id=row.id)
         await self._journal(row, "disarmed", {})
         return self.to_dict(row)
 
@@ -607,6 +619,16 @@ class StandingOrderService:
         if row is None:
             raise ValueError("no such standing order")
         if row.status in CLOSED:
+            return self.to_dict(row)
+        if (row.armed_by or "").startswith("scout:"):
+            await self.engine.scout_permission.revoke(order_id=row.id)
+        if (row.armed_by or "").startswith("scout:") and row.status in ("working", "placing"):
+            if row.order_id:
+                await self._request_scout_cancel(row)
+                async with self.engine.sf() as session:
+                    row = await session.get(StandingOrder, row.id)
+            else:
+                raise ValueError("Submission underway. Verify its broker status before cancelling.")
             return self.to_dict(row)
         if row.order_id:
             with contextlib.suppress(Exception):
@@ -694,6 +716,11 @@ class StandingOrderService:
             return await self._reconcile_placing(row)
         if row.status == "working":
             return await self._check_working(row, now)
+        if (row.armed_by or "").startswith("scout:"):
+            try:
+                self.engine.scout_permission.validate(row)
+            except ValueError as exc:
+                return await self._finish(row, "expired", str(exc))
         # armed: expired?
         if row.expires_on < now.date().isoformat():
             return await self._finish(row, "expired", "not triggered before it expired")
@@ -838,10 +865,38 @@ class StandingOrderService:
     async def _place(self, row: StandingOrder, qty: float, limit: float, q) -> None:
         attempt = {"n": len(row.attempts or []) + 1, "at": utcnow().isoformat(), "qty": qty, "limit": limit,
                    "bid": getattr(q, "bid", None), "ask": getattr(q, "ask", None)}
-        row = await self._update(row.id, status="placing", attempts=[*(row.attempts or []), attempt])
+        if (row.armed_by or "").startswith("scout:"):
+            # A stale tick cannot overwrite a cancellation, and two concurrent
+            # ticks cannot both claim the single approved attempt.
+            from sqlalchemy import update
+            async with self.engine.sf() as session:
+                claim = await session.execute(update(StandingOrder).where(
+                    StandingOrder.id == row.id, StandingOrder.status == "armed",
+                    StandingOrder.armed_by == row.armed_by, StandingOrder.order_id.is_(None),
+                    StandingOrder.filled_qty == 0,
+                ).values(status="placing", attempts=[attempt]).returning(StandingOrder))
+                row = claim.scalar_one_or_none()
+                await session.commit()
+            if row is None:
+                return
+        else:
+            row = await self._update(row.id, status="placing", attempts=[*(row.attempts or []), attempt])
         try:
-            res = await self.engine.orders.place(self._intent(row, qty, limit))
+            if (row.armed_by or "").startswith("scout:"):
+                if qty != 1 or row.filled_qty:
+                    return await self._finish(row, "failed", "Scout authorization is for a single unfilled share")
+                try:
+                    self.engine.scout_permission.validate(row, limit)
+                except ValueError as exc:
+                    return await self._finish(row, "expired", str(exc))
+                res = await self.engine.orders.place(self._intent(row, qty, limit),
+                    before_submit=lambda: self.engine.scout_permission.validate(row, limit))
+            else:
+                res = await self.engine.orders.place(self._intent(row, qty, limit))
         except Exception as exc:                                # noqa: BLE001 - a validation error, not a venue outcome
+            if (row.armed_by or "").startswith("scout:"):
+                await self._journal(row, "submission_unknown", {"reason": type(exc).__name__})
+                return  # retain placing, reconcile by standing ID
             await self._update(row.id, status="armed")
             return await self._refused(row, str(exc))
         oid = res.get("id")
@@ -852,7 +907,8 @@ class StandingOrderService:
                                  status="working", working_since=utcnow())
         await self._journal(row, "placed", {"orderId": oid, "qty": qty, "limit": limit, "status": status})
         if status in _REFUSED:
-            await self._update(row.id, status="armed", order_id=None)
+            if not (row.armed_by or "").startswith("scout:"):
+                await self._update(row.id, status="armed", order_id=None)
             await self._refused(row, str(res.get("rejectReason") or status))
 
     async def _reconcile_placing(self, row: StandingOrder) -> None:
@@ -869,28 +925,66 @@ class StandingOrderService:
                                working_since=utcnow())
             await self._journal(row, "reconciled", {"orderId": o.id, "status": o.status})
         else:
+            if (row.armed_by or "").startswith("scout:"):
+                return await self._finish(row, "failed", "No submission evidence. Reconcile before further action.")
             await self._update(row.id, status="armed")
             await self._journal(row, "reconciled", {"orderId": None, "note": "no order was created - back to armed"})
+
+    async def _request_scout_cancel(self, row: StandingOrder) -> None:
+        # A missing executor cannot confirm a request. Keep monitoring the
+        # original order, retry with a cooldown, and never create another entry.
+        oid = row.order_id
+        clock = time.monotonic()
+        self._cancel_retry = {key: expiry for key, expiry in self._cancel_retry.items() if expiry > clock}
+        if not oid or clock < self._cancel_retry.get(oid, 0):
+            return
+        self._cancel_retry[oid] = clock + 30
+        uncertain = "Cancellation uncertain. Verify broker status. Retrying in 30 seconds."
+        try:
+            reply = await self.engine.orders.cancel(oid)
+        except Exception:
+            return await self._note_wait(row, uncertain)
+        if not reply or reply.get("cancelWarning"):
+            return await self._note_wait(row, uncertain)
+        await self._note_wait(row, "Cancellation requested. Waiting for broker confirmation.")
 
     async def _check_working(self, row: StandingOrder, now: dt.datetime) -> None:
         async with self.engine.sf() as session:
             o = await session.get(Order, row.order_id) if row.order_id else None
         if o is None:
+            if (row.armed_by or "").startswith("scout:"):
+                return await self._note_wait(row, "Missing broker order record. Reconciliation required.")
             await self._update(row.id, status="armed", order_id=None)
             return
         if o.status in _TERMINAL:
+            self._cancel_retry.pop(o.id, None)
             row = await self._account_fill(row, o)
             if o.status in _REFUSED:
-                await self._update(row.id, status="armed", order_id=None)
+                if (row.armed_by or "").startswith("scout:"):
+                    if row.filled_qty:
+                        return await self._complete(row)
+                else:
+                    await self._update(row.id, status="armed", order_id=None)
                 return await self._refused(row, str(o.reject_reason or o.status))
             remaining_qty = (float(row.qty) - float(row.filled_qty)) if row.qty else None
             if o.status == "FILLED" and (remaining_qty is None or remaining_qty < 1):
                 return await self._complete(row)
+            if (row.armed_by or "").startswith("scout:"):
+                if row.filled_qty:
+                    return await self._complete(row)
+                return await self._finish(row, "expired", "Scout attempt ended without a fill")
             # cancelled / partially filled: back to armed - the next tick re-prices what is left
             await self._update(row.id, status="armed", order_id=None)
             return
+        if (row.armed_by or "").startswith("scout:") and (row.last_error or "").startswith("Cancellation uncertain"):
+            return await self._request_scout_cancel(row)
         waited = (utcnow() - (row.working_since or utcnow())).total_seconds()
         if waited >= float(self.s("fill_wait_seconds", 60.0)):
+            if (row.armed_by or "").startswith("scout:"):
+                # Keep watching until terminal venue evidence. Never lose a late fill.
+                if not row.last_error or not row.last_error.startswith("Cancellation requested"):
+                    await self._request_scout_cancel(row)
+                return
             if len(row.attempts or []) >= int(self.s("max_attempts", 5)):
                 with contextlib.suppress(Exception):
                     await self.engine.orders.cancel(o.id)
@@ -939,6 +1033,8 @@ class StandingOrderService:
     async def _refused(self, row: StandingOrder, reason: str) -> None:
         await self._update(row.id, last_error=reason)
         await self._journal(row, "refused", {"reason": reason})
+        if (row.armed_by or "").startswith("scout:"):
+            return await self._finish(row, "failed", f"Scout attempt refused: {reason}")
         if "quote age" in reason.lower():
             return                                              # a timing miss: the next tick re-tries
         tries = len(row.attempts or [])

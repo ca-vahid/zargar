@@ -72,10 +72,9 @@ FLOW = register(TechniqueInfo(
 
 SCOUT = register(TechniqueInfo(
     id="scout", label="Scout", version="0.3", page="scout", settings_prefix="techniques.scout.",
-    tabs=("candidates", "lanes", "status"),
-    description="Research-only idea finder: opportunistic insider clusters (S1) and earnings-reaction "
-                "drift (S2) from SEC filings, filtered by two LLM analyst lanes and traded only in "
-                "simulated research books. Places no broker orders.",
+    tabs=("agent", "lab", "candidates", "lanes", "dossier", "status"),
+    description="Research screens and agent ideas with simulated comparisons. Selected picks can also "
+                "use a paper account. A live standing order needs separate user authorization.",
 ))
 
 OPTIONS_CARTEL = register(TechniqueInfo(

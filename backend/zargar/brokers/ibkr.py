@@ -16,6 +16,7 @@ Hardened for real money (2026-10-02, live go-live on IBKR):
 from __future__ import annotations
 
 import asyncio
+import math
 import logging
 from typing import Awaitable, Callable
 
@@ -73,6 +74,10 @@ class IBKRBroker(QuoteFeed, Executor):
                  exec_seen: Callable[[str], Awaitable[bool]] | None = None,
                  on_state: Callable[[str, dict], Awaitable[None]] | None = None, ib_factory=None) -> None:
         Executor.__init__(self)
+        self.expected_account = ""
+        self.bound_portfolio = ""
+        self._identity_refused = False
+        self.last_sync_refusal: str | None = None
         self._host = host
         self._port = port
         self._client_id = client_id
@@ -95,6 +100,14 @@ class IBKRBroker(QuoteFeed, Executor):
         self.caught_up = False
 
     # ------------------------------------------------------------- connection
+    def identity_ok(self) -> bool:
+        if not self.expected_account:
+            return True
+        try:
+            return list(self._ib.managedAccounts()) == [self.expected_account]
+        except Exception:
+            return False
+
     def account_kind(self) -> str | None:
         """'paper' when every managed account is an IBKR paper account (DU...), 'live' when none is, None unknown
         (review B2, 2026-10-04: which money trades must never depend on the gateway port alone)."""
@@ -137,7 +150,20 @@ class IBKRBroker(QuoteFeed, Executor):
         self.caught_up = False
         ib = self._new_ib()
         await ib.connectAsync(self._host, self._port, clientId=self._client_id, timeout=10)
+        if self.expected_account:
+            try:
+                if list(ib.managedAccounts() or []) != [self.expected_account]:
+                    raise RuntimeError("IBKR account does not match the pinned gateway identity")
+            except Exception:
+                ib.disconnect()
+                if not self._identity_refused:
+                    self._identity_refused = await self._notify("identity_refused", {"port": self._port})
+                raise
+            self._identity_refused = False
         self._ib = ib
+        self._trades.clear()
+        self._cancel_requested.clear()
+        self._last_error.clear()
         # 2026-10-06 05:15 PT: a NEW session starts linked - the 1100 "link lost" flag of the previous session was only
         # ever cleared by 1101/1102, which a restarted gateway never sends, so the app kept refusing orders and kept
         # reconnecting over a healthy connection. If the gateway is still cut off it says so again (1100).
@@ -208,17 +234,24 @@ class IBKRBroker(QuoteFeed, Executor):
 
     async def stop(self) -> None:
         self._stopping = True
+        self.caught_up = False
+        retry = getattr(self, "_catch_up_task", None)
+        if retry is not None:
+            retry.cancel()
         if self._reconnect_task is not None:
             self._reconnect_task.cancel()
         if self._ib and self._ib.isConnected():
             self._ib.disconnect()
 
-    async def _notify(self, kind: str, data: dict) -> None:
+    async def _notify(self, kind: str, data: dict) -> bool:
         if self._on_state is not None:
             try:
                 await self._on_state(kind, data)
             except Exception:  # pragma: no cover - journaling is best-effort
                 log.debug("ibkr state callback failed", exc_info=True)
+                return False
+            return True
+        return False
 
     # ------------------------------------------------------------- catch-up
     async def catch_up(self) -> dict:
@@ -286,6 +319,7 @@ class IBKRBroker(QuoteFeed, Executor):
             return
         from ib_async import LimitOrder, MarketOrder, Order as IbOrder, StopOrder
 
+        session = self._ib
         contract = _contract_for(order.symbol, order.sec_type)
         qualified = await self._ib.qualifyContractsAsync(contract)
         if not qualified or qualified[0] is None:
@@ -315,6 +349,19 @@ class IBKRBroker(QuoteFeed, Executor):
         if order.oca_group:
             ib_order.ocaGroup = order.oca_group
             ib_order.ocaType = 1
+        if self.expected_account:
+            if (not self.connected or session is not self._ib or not self.identity_ok()
+                    or order.portfolio_id != self.bound_portfolio):
+                await self.emit(ExecReport(kind="rejected", order_id=order.id, reason="Gateway binding changed"))
+                return
+            ib_order.account = self.expected_account
+            if order.preflight:
+                try:
+                    order.preflight()
+                except Exception as exc:
+                    await self.emit(ExecReport(kind="rejected", order_id=order.id,
+                                               reason=f"Final entry check: {exc}"))
+                    return
         trade = self._ib.placeOrder(contract, ib_order)
         self._trades[order.id] = trade
         await self.emit(ExecReport(kind="accepted", order_id=order.id))
@@ -327,13 +374,17 @@ class IBKRBroker(QuoteFeed, Executor):
                     trade = t
                     self._trades[order_id] = t
                     break
-        if trade is None:
+        if trade is None or not self.connected or not self.identity_ok():
+            return False
+        if self.expected_account and trade.order.account != self.expected_account:
             return False
         self._cancel_requested.add(order_id)
         self._ib.cancelOrder(trade.order)
         return True
 
     def _order_id_for(self, ib_order) -> str | None:
+        if self.expected_account and getattr(ib_order, "account", None) != self.expected_account:
+            return None
         return getattr(ib_order, "orderRef", None) or None
 
     def _oid_for_req(self, req_id: int) -> str | None:
@@ -414,6 +465,8 @@ class IBKRBroker(QuoteFeed, Executor):
 
     async def _emit_fill(self, oid: str, fill, *, from_catch_up: bool = False, commission_unknown: bool = False) -> bool:
         ib_id = fill.execution.execId
+        if self.expected_account and getattr(fill.execution, "acctNumber", None) != self.expected_account:
+            raise RuntimeError("execution outside configured account")
         xid = exec_id_for(ib_id)
         if xid in self._emitted:
             return False
@@ -427,22 +480,63 @@ class IBKRBroker(QuoteFeed, Executor):
             except Exception:  # noqa: BLE001 - a failed lookup must not double-apply: skip, the next catch-up retries
                 log.warning("IBKR exec dedupe lookup failed for %s - not applied now", xid)
                 return False
+        # Reserve during dispatch. A rolled back execution must be replayable.
+        if xid in self._emitted:
+            return False
         self._emitted.add(xid)
-        commission = self._commission_of(fill)
-        await self.emit(ExecReport(
-            kind="fill", order_id=oid, exec_id=xid,
-            fill_qty=float(fill.execution.shares), fill_price=float(fill.execution.price),
-            commission=float(commission or 0.0),
-            evidence={"venue": "ibkr", "ibExecId": ib_id, "account": getattr(fill.execution, "acctNumber", None),
-                      **({"commission": "unknown"} if commission is None or commission_unknown else {}),
-                      **({"replayed": True} if from_catch_up else {})}))
+        try:
+            commission = self._commission_of(fill)
+            await self.emit(ExecReport(
+                kind="fill", order_id=oid, exec_id=xid,
+                fill_qty=float(fill.execution.shares), fill_price=float(fill.execution.price),
+                commission=float(commission or 0.0),
+                evidence={"venue": "ibkr", "ibExecId": ib_id, "account": getattr(fill.execution, "acctNumber", None),
+                          **({"commission": "unknown"} if commission is None or commission_unknown else {}),
+                          **({"replayed": True} if from_catch_up else {})}))
+        except BaseException:
+            self._emitted.discard(xid)
+            raise
         return True
+
+    def observed_stops(self, account: str) -> list[dict] | None:
+        """Read the connected session's cache only. Absence cannot prove cancellation."""
+        if not account or not self.connected or not self.identity_ok():
+            return None
+        try:
+            rows = []
+            for trade in self._ib.openTrades():
+                order, contract = trade.order, trade.contract
+                if (getattr(order, "account", None) != account or contract.secType != "STK"
+                        or order.action != "SELL" or order.orderType not in ("STP", "STP LMT")):
+                    continue
+                price = float(order.auxPrice)
+                qty = float(order.totalQuantity) - float(getattr(trade.orderStatus, "filled", 0) or 0)
+                if not (0 < price < 1e12 and 0 < qty < 1e12):
+                    continue
+                rows.append({"reference": getattr(order, "orderRef", None), "ticker": contract.symbol,
+                             "price": price, "remaining": qty, "tif": order.tif,
+                             "status": trade.orderStatus.status,
+                             **({"ownedStop": order.orderType == "STP" and
+                                 getattr(order, "clientId", None) == self._client_id}
+                                if self.expected_account else {})})
+            return rows
+        except Exception:
+            log.warning("Could not read the linked account's stop snapshot")
+            return None
 
     # ------------------------------------------------------------- account
     async def account_state(self, *, cash_currency: str = "USD") -> dict | None:
         """{cash, cashByCurrency, positions:[{symbol, secType, qty, avgCost, currency}], account} or None."""
-        if not self.connected:
+        # Keep the public state-or-None contract. The engine serializes reads per
+        # Gateway and consumes this diagnostic immediately. No account data in it.
+        self.last_sync_refusal = None
+
+        def refuse(reason: str) -> None:
+            self.last_sync_refusal = reason
             return None
+
+        if not self.connected:
+            return refuse("gateway disconnected")
         # ONE summary request in flight per session (2026-10-06): until the first summary arrives ib_async opens a NEW
         # subscription per call; timed-out passes during an outage piled them up past IBKR's limit (notice 322). The
         # pending request is shielded from the timeout and reused by the next pass; a new session starts a new one.
@@ -454,32 +548,74 @@ class IBKRBroker(QuoteFeed, Executor):
             rows = await asyncio.wait_for(asyncio.shield(task), timeout=REQUEST_TIMEOUT_S)
         except asyncio.TimeoutError:
             log.warning("IBKR account summary did not answer within %ss - sync skipped this pass", REQUEST_TIMEOUT_S)
-            return None
+            return refuse("account summary timed out")
+        if not self.connected or self._ib is not getattr(self, "_acct_summary_ib", None) or task is not self._acct_summary_task:
+            return refuse("gateway session changed during summary")  # a reconnect replaced the session while the old summary was in flight
+        # Some Gateways label the $LEDGER summary rows "All" even on a
+        # single-account login. Never book that aggregate. Get the balances
+        # from the account-specific subscription on the very same connection.
+        if any(getattr(r, "account", None) == "All" for r in rows or ()):
+            try:
+                managed = list(self._ib.managedAccounts())
+                if len(managed) != 1 or not managed[0] or managed[0] == "All":
+                    return refuse("ambiguous managed accounts")
+                owner = managed[0]
+                named = [r for r in rows if r.account == owner]
+                if not named or any(r.account not in (owner, "All") for r in rows):
+                    return refuse("missing or mixed named summary")
+                cash_tags = ("CashBalance", "$LEDGER-CashBalance")
+                balances = [r for r in self._ib.accountValues() if r.account == owner
+                            and not getattr(r, "modelCode", "") and r.tag in cash_tags
+                            and r.currency and r.currency != "BASE"]
+                expected = {r.currency for r in rows if r.tag in cash_tags
+                            and r.currency and r.currency != "BASE"}
+                currencies = {r.currency for r in balances}
+                if (not balances or len(balances) != len(currencies) or not expected.issubset(currencies)
+                        or any(not math.isfinite(float(r.value)) for r in balances)):
+                    return refuse("invalid or incomplete named cash balances")
+                rows = [r for r in named if r.tag not in cash_tags] + balances
+            except (AttributeError, TypeError, ValueError):
+                return refuse("malformed named balance")
         by_cur: dict[str, float] = {}
-        settled = None
+        settled_by_cur: dict[str, float] = {}
         account = None
         for r in rows or []:
             account = account or getattr(r, "account", None)
-            # per-currency cash: "CashBalance", or "$LEDGER-CashBalance" when the gateway's "Use $LEDGER- prefix for
-            # per-currency keys" is on (IB Gateway default; seen on the paper account 2026-10-02)
-            if r.tag in ("CashBalance", "$LEDGER-CashBalance") and r.currency and r.currency != "BASE":
-                try:
-                    by_cur[r.currency] = by_cur.get(r.currency, 0.0) + float(r.value)
-                except (TypeError, ValueError):
-                    pass
-            if r.tag in ("SettledCash", "$LEDGER-SettledCash") and r.currency == cash_currency:
-                try:
-                    settled = float(r.value)
-                except (TypeError, ValueError):
-                    pass
+            if not account or getattr(r, "account", None) != account:
+                log.warning("IBKR sync skipped: ambiguous account summary")
+                return refuse("ambiguous account summary")
+            tag = r.tag.removeprefix("$LEDGER-")
+            if tag not in ("CashBalance", "SettledCash"):
+                continue
+            currency = str(r.currency or "").strip().upper()
+            if currency == "BASE":
+                continue
+            amounts = by_cur if tag == "CashBalance" else settled_by_cur
+            try:
+                value = float(r.value)
+            except (TypeError, ValueError, OverflowError):
+                return refuse("malformed currency balance")
+            if not currency or currency in amounts or not math.isfinite(value):
+                log.warning("IBKR sync skipped: invalid or duplicate currency balance")
+                return refuse("invalid or duplicate currency balance")
+            amounts[currency] = value
+        if account and not by_cur:
+            return refuse("missing cash balances")
+        settled = settled_by_cur.get(cash_currency.upper())
+        if self.expected_account and (account != self.expected_account or not self.identity_ok()):
+            log.warning("IBKR summary does not match pinned account")
+            return refuse("summary identity mismatch")
         positions = []
         for p in self._ib.positions() or []:
             c = p.contract
             if getattr(c, "secType", "") != "STK":
                 continue
+            if getattr(p, "account", None if self.expected_account else account) != account:
+                log.warning("IBKR sync skipped: position and cash belong to different accounts")
+                return refuse("position and cash account mismatch")
             sym = c.symbol + (".TO" if getattr(c, "primaryExchange", "") == "TSE" else "")
             positions.append({"symbol": sym, "secType": "STK", "qty": float(p.position),
                               "avgCost": float(p.avgCost), "currency": getattr(c, "currency", None)})
-        cash = by_cur.get(cash_currency, 0.0)
+        cash = by_cur.get(cash_currency.upper(), 0.0)
         return {"account": account, "cash": cash, "settledCash": settled, "cashByCurrency": by_cur,
                 "positions": positions}

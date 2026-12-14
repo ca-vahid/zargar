@@ -66,7 +66,7 @@ export function TradeCheckBox() {
       <div className="so-plan-head"><div className="so-plan-title"><b>Trade check</b>
         <span className="so-dim">The odds of a buy before it goes in: stop-hit chance, likely outcome, past results, news.</span></div></div>
       <div className="tc-form">
-        <input placeholder="Symbol" value={sym} onChange={(e) => setSym(e.target.value)} onKeyDown={(e) => e.key === "Enter" && run()} />
+        <input type="text" aria-label="Trade check symbol" autoCapitalize="characters" autoComplete="off" placeholder="Symbol" value={sym} onChange={(e) => setSym(e.target.value)} onKeyDown={(e) => e.key === "Enter" && run()} />
         <label>stop %<input type="number" min={1} max={60} value={stop} onChange={(e) => setStop(e.target.value)} /></label>
         <label>days<input type="number" min={1} max={40} value={days} onChange={(e) => setDays(e.target.value)} /></label>
         <button className="primary-btn" disabled={busy || !sym.trim()} onClick={run}>{busy ? "Checking…" : "Check"}</button>

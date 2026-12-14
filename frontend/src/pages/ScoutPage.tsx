@@ -9,11 +9,13 @@ import { api } from "../lib/api";
 import { useAsync } from "../lib/useAsync";
 import { useStore } from "../store";
 import { AgentTab } from "./ScoutAgent";
+import { ScoutLabTab } from "./ScoutLab";
 import { DossierTab, queueDossier } from "./ScoutDossier";
 import type { ScoutCandidate, ScoutEntry, ScoutLane, ScoutReport, ScoutStatus, ScoutVerdict } from "../types";
 
 const TABS = [
   { key: "agent", label: "Agent" },
+  { key: "lab", label: "Research lab" },
   { key: "candidates", label: "Candidates" },
   { key: "lanes", label: "Lanes" },
   { key: "dossier", label: "Research" },
@@ -209,9 +211,10 @@ export function ScoutPage() {
               onClick={() => setPageTab(t.key)}>{t.label}</button>
           ))}
         </div>
-        <span className="muted tips-head-sub">research only · simulated books, never a broker</span>
+        {tab !== "lab" && <span className="muted tips-head-sub">Simulation · Broker paper · Live only by separate authorization</span>}
       </div>
       {tab === "agent" && <AgentTab />}
+      {tab === "lab" && <ScoutLabTab />}
       {tab === "candidates" && <CandidatesTab />}
       {tab === "lanes" && <LanesTab />}
       {tab === "dossier" && <DossierTab />}
@@ -438,7 +441,7 @@ function VerdictCard({ v }: { v: ScoutVerdict }) {
 function LaneRow({ l, scale, trend, open, onToggle }: { l: ScoutLane; scale: number; trend: number[]; open: boolean; onToggle: () => void }) {
   const who = l.lane === "random" ? "random" : l.lane.includes("claude") ? "claude" : l.lane.includes("gpt") ? "gpt" : "screen";
   const drop = l.lane.endsWith("_drop");
-  const v = l.entries ? l.totalNet : 0;
+  const v = l.totalNet ?? 0;
   const w = Math.min(50, (Math.abs(v) / scale) * 50);
   const traded = l.open + l.closed;
   return (
@@ -528,17 +531,17 @@ function LanesTab() {
   const reports = useAsync(() => api.scoutReports(60), []);
   const cands = useAsync(() => api.scoutCandidates(30), []);
   const [open, setOpen] = useState<string | null>(null);
-  const lanes = (st.data ?? []).filter((l) => !l.lane.startsWith("agent_"));     // the agent's books: Agent tab
+  const lanes = (st.data ?? []).filter((l) => l.lane !== "paper" && !l.lane.startsWith("agent_"));
   const trend = useMemo(() => {
     const m: Record<string, number[]> = {};
     for (const r of [...(reports.data ?? [])].sort((a: ScoutReport, b: ScoutReport) => a.day.localeCompare(b.day))) {
-      for (const l of r.lanes) if (l.entries > 0 || m[l.lane]) (m[l.lane] ??= []).push(l.totalNet);
+      for (const l of r.lanes) if (l.totalNet != null && (l.entries > 0 || m[l.lane])) (m[l.lane] ??= []).push(l.totalNet);
     }
     return m;
   }, [reports.data]);
   if (st.loading && !st.data) return <Spinner label="loading lanes…" />;
   if (st.error) return <ErrorState message={st.error} onRetry={st.reload} />;
-  const scale = Math.max(20, ...lanes.map((l) => Math.abs(l.entries ? l.totalNet : 0)));
+  const scale = Math.max(20, ...lanes.map((l) => Math.abs(l.totalNet ?? 0)));
   const random = lanes.find((l) => l.lane === "random");
   return (
     <>

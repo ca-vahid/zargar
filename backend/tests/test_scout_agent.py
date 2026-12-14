@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 
 from zargar import events as ev
 from zargar.domain import Bar, new_id
-from zargar.models import Event, Order, ScoutAgentLesson, ScoutAgentRun, ScoutCandidate, ScoutEntry
+from zargar.models import Event, Order, ScoutAgentLesson, ScoutAgentRun, ScoutEntry
 from zargar.techniques.scout import agent_plan as ap
 from zargar.techniques.scout import agent_score as sc
 from zargar.techniques.scout import agent_tools as at
@@ -313,6 +313,11 @@ async def test_the_agent_day_end_to_end(agent_rig, engine):
         entries = {e.book: e for e in (await s.execute(select(ScoutEntry))).scalars().all() if e.book != "agent_screen"}
         screen = (await s.execute(select(ScoutEntry).where(ScoutEntry.book == "agent_screen"))).scalars().all()
     assert run.status == "ok" and run.tool_calls == 2 and run.cost_usd > 0 and len(run.transcript) == 4
+    assert all(obs.get("observedAt") for obs in run.transcript)
+    assert all(p.get("cutoff") and p["lab"]["version"] == "scout-lab.1" for p in run.proposals)
+    # Two quotes from the same chart count once. A lab finding leaves the original status untouched.
+    assert run.proposals[0]["lab"]["evidenceCount"] == 1
+    assert run.proposals[0]["lab"]["verdict"] == "incomplete"
     ok = [p for p in run.proposals if p["check"]["ok"]]
     bad = [p for p in run.proposals if not p["check"]["ok"]]
     assert [p["ticker"] for p in ok] == ["AAPL"] and bad[0]["ticker"] == "NVDA"
@@ -655,6 +660,8 @@ async def test_routes_read_the_agent(agent_rig, engine):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as h:
         r = (await h.get("/api/scout/agent")).json()
         assert {"runs", "scorecard", "lessons", "lanes"} <= set(r)
+        assert r["paper"] == {"lane": None, "routeWarning": "Paper route off"}
+        assert r["limitEnd"] == "15:30"
         assert {l["lane"] for l in r["lanes"]} == {"agent_claude", "agent_gpt", "agent_random", "agent_screen"}
         assert r["scorecard"]["gate"]["verdict"] == "no proven edge yet"
         assert (await h.get("/api/scout/agent/runs/nope")).status_code == 404

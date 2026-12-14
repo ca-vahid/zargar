@@ -608,7 +608,8 @@ class ScoutService:
             cand = (await s.execute(select(ScoutCandidate.kind, ScoutCandidate.status, func.count())
                                     .group_by(ScoutCandidate.kind, ScoutCandidate.status))).all()
         return {
-            "technique": "scout", "researchOnly": True, "screenVersion": SCREEN_VERSION,
+            "technique": "scout", "researchOnly": not bool(self.s("paper_enabled", False)),
+            "screenVersion": SCREEN_VERSION,
             "enabled": {"daily": bool(self.s("daily_enabled", True)), "s1": bool(self.s("s1_insider_enabled", True)),
                         "s2": bool(self.s("s2_earnings_enabled", True))},
             "running": self.running,

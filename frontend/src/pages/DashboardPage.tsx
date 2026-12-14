@@ -418,7 +418,7 @@ function EquityCurvePanel() {
   // never arrive in the snapshot, so nothing extra to filter here.
   const books = useMemo(
     () => portfolios.filter((p) => (mode === "live"
-      ? p.kind === "live" || p.kind === "paper"
+      ? p.kind === "live"
       : p.kind === "sim") && !p.archived)
       .sort((a, b) => a.name.localeCompare(b.name)),
     [portfolios, mode]);
@@ -628,13 +628,13 @@ function RecentActivity() {
     () => Object.fromEntries(portfolios.map((p) => [p.id, p.name])), [portfolios]);
   const preal = useMemo(
     () => Object.fromEntries(portfolios.map(
-      (p) => [p.id, p.kind === "live" || p.kind === "paper"])), [portfolios]);
+      (p) => [p.id, p.kind === "live"])), [portfolios]);
   const goTrade = (symbol: string) => { setActiveSymbol(symbol); setPage("trade"); };
   const portfolioCell = (pid: string) => (
     <td className="muted">
       {pname[pid] ?? "—"}{" "}
       {isRealBook(kindOf[pid])
-        ? <span className={`status-pill ${preal[pid] ? "bad" : "dim"}`}>{preal[pid] ? "real" : "practice"}</span>
+        ? <span className={`status-pill ${preal[pid] ? "bad" : "dim"}`}>{preal[pid] ? "real" : kindOf[pid] === "paper" ? "paper" : "simulation"}</span>
         : <ResearchBadge compact />}
     </td>
   );
@@ -807,7 +807,7 @@ function EquityHero() {
   // used to sparkline ONE arbitrary sim book under a four-book total
   const wsBooks = useMemo(
     () => (live
-      ? portfolios.filter((p) => (p.kind === "live" || p.kind === "paper") && !p.archived)
+      ? portfolios.filter((p) => (p.kind === "live") && !p.archived)
       : sims),
     [live, portfolios, sims]);
   // the board's selected book (the curve's picker, or a chip below) — the
@@ -834,7 +834,7 @@ function EquityHero() {
       <div className="dash-hero-top">
         <div className="dash-hero-main">
           <div className="dash-hero-lbl">
-            {selected ? selected.name : live ? "Real money · all accounts" : "Practice book"}
+            {selected ? selected.name : live ? "Real money · all accounts" : "Simulator"}
             {!live && <span className="dash-hero-tag">simulated</span>}
             {selected && <> · <button className="link-btn dash-hero-all" onClick={() => setDashBook("all")}>all books</button></>}
           </div>
@@ -856,6 +856,9 @@ function EquityHero() {
                 today{move.partial ? " (so far as priced)" : ""}</span>
             </div>
           )}
+          {!live && portfolios.filter(p => p.kind === "paper" && !p.archived).map(p => (
+            <div className="dash-hero-sub" key={p.id}>Broker paper · {fmtCcy(p.equity ?? p.cash, p.baseCurrency ?? "USD")}</div>
+          ))}
           {live && blended !== null && (
             <div className="dash-hero-sub" title={`Blended at live USD/CAD ${usdCad?.toFixed(4)}`}>
               ≈ {fmtCcy(blended, "CAD")} combined at today's FX
@@ -865,6 +868,10 @@ function EquityHero() {
         {pts.length > 1 && <Spark pts={pts} up={upMove} />}
         <div className="dash-hero-side">
           {halt.engaged && <span className="status-pill bad">HALTED — nothing can trade</span>}
+          {broker?.paperGateway?.configured && !broker.paperGateway.connected &&
+            <span className="status-pill warn">Paper gateway offline</span>}
+          {broker?.ibkrConnected === false && broker?.paperGateway?.configured &&
+            <span className="status-pill bad">Live gateway offline</span>}
           {broker && broker.feedConnected === false && (
             <span className="status-pill bad">price feed down</span>
           )}

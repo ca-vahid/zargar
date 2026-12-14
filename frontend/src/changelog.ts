@@ -4,7 +4,7 @@
 // commit log); every release bumps APP_VERSION here AND in package.json,
 // backend/zargar/__init__.py and backend/pyproject.toml.
 
-export const APP_VERSION = "0.9.76";
+export const APP_VERSION = "0.9.82";
 
 export type ChangeTag = "major" | "new" | "improved" | "fixed" | "security";
 
@@ -17,6 +17,33 @@ export interface Release {
 }
 
 export const CHANGELOG: Release[] = [
+  {version:"0.9.82",date:"2026-12-13",title:"Scout Research Lab",items:[
+    {tag:"new",text:"Replay Scout research, inspect eight evidence checks and explore how a different entry price changes the plan."},
+    {tag:"improved",text:"Compare Claude, GPT, the screen and random picks with matched results, fill rates and separate broker paper outcomes."},
+    {tag:"fixed",text:"Trade Check now requests its own history window. Gateway alerts can retry if only the desk toast succeeded."},
+  ]},
+  {version:"0.9.81",date:"2026-12-13",title:"Account sync alerts and fill recovery",items:[
+    {tag:"fixed",text:"A rejected IBKR balance sync now explains why entries are blocked and alerts once per affected Gateway until a successful sync."},
+    {tag:"fixed",text:"SnapTrade and the simulator retain unconfirmed fills for retry. Simulated option expiry updates the book and the ledger together."},
+    {tag:"improved",text:"A quiet Discord channel no longer clears a recent delivery delay after 15 minutes."},
+  ]},
+  {version:"0.9.80",date:"2026-12-13",title:"Gateway and ledger safeguards",items:[
+    {tag:"fixed",text:"Record fills, fees, positions and cash together. Replayed executions no longer repeat the balance change."},
+    {tag:"improved",text:"Flag mismatched Gateway logins and refuse ambiguous cash summaries. Tips now distinguishes delayed Discord delivery from a stalled connection."},
+  ]},
+  {version:"0.9.79",date:"2026-12-13",title:"Scout paper trading",items:[
+    {tag:"new",text:"Restrict paper entries to Scout while live routing stays independent. Verified broker-held lots still count toward the position limit."},
+  ]},
+  {version:"0.9.78",date:"2026-12-12",title:"Gateway balance sync",items:[
+    {tag:"improved",text:"Startup skips quote requests for expired options in position history."},
+    {tag:"fixed",text:"When IBKR groups cash under All, Zargar reads the single signed-in account’s balances and refuses ambiguous or incomplete data."},
+  ]},
+  {version:"0.9.77",date:"2026-12-12",title:"Scout and Tips · separate paper and live trading",items:[
+    {tag:"new",text:"Practice shows broker paper separately from simulation. Live shows real money only. Switching views leaves trading permissions unchanged."},
+    {tag:"new",text:"Scout tracks results after commissions, checks limit ideas in the afternoon and flags unresolved holdings. Idea alerts and one-share live authorizations are optional."},
+    {tag:"fixed",text:"Separate Gateway connections verify account identity. A missing broker order stays unresolved until a broker report confirms its status."},
+    {tag:"improved",text:"Scout and Tips lead the desk. Retired strategies keep their records and no longer schedule new entries."},
+  ]},
   {version:"0.9.76",date:"2026-12-07",title:"The pre-open feed check asks Alpaca itself",items:[
     {tag:"fixed",text:"The 09:00 feed self-test fetched its test bars through the Yahoo fallback, so a Yahoo rate limit raised a false \"check the Alpaca subscription\" alarm (2026-12-07). It now makes one small request to Alpaca with the app's own keys, tries once more after 20 seconds, and names what it saw."},
   ]},

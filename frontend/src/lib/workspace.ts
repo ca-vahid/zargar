@@ -1,20 +1,12 @@
-// The one place that decides what belongs to which workspace.
-//
-// Practice = the in-app simulator (sim + shadow books). Fake money, no venue.
-// Live     = real venues: live brokerage accounts AND broker-hosted paper
-//            accounts (IBKR paper trades on IBKR's systems with their numbers,
-//            so it lives here, clearly badged — greyed until IBKR activates).
-//
-// W6.5 (2026-10-03): the workspace is a VIEW - it only changes what you see (kept per browser). Real-order
-// routing is a separate server switch, `trading.mode` (useLiveRouting): with it on, Practice and the live books
-// both keep trading in the background whichever workspace is on screen.
+// Practice includes broker paper, simulation and shadow research. Keep totals separate.
+// Live shows real money only. Views are per browser. Neither view grants order permission.
 import { useMemo } from "react";
 import { useStore } from "../store";
 import type { Portfolio } from "../types";
 
 export type Workspace = "live" | "practice";
-export const LIVE_KINDS = new Set(["live", "paper"]);
-export const PRACTICE_KINDS = new Set(["sim", "shadow"]);
+export const LIVE_KINDS = new Set(["live"]);
+export const PRACTICE_KINDS = new Set(["sim", "shadow", "paper"]);
 // Money vs evidence. Shadow books are practice-SIDE (so the workspace filter
 // rightly keeps them) but they are NOT money: they are the per-source track
 // record. Anything that adds up to a balance must use this instead — the
@@ -34,7 +26,7 @@ export function useWorkspace(): Workspace {
     ?? ((s.settings["trading.mode"] ?? "practice") === "live" ? "live" : "practice"));
 }
 
-/** Real orders route to live/paper accounts (server `trading.mode` = live). Independent of the view. */
+/** Real orders route to live accounts (server `trading.mode` = live). Independent of the view. */
 export function useLiveRouting(): boolean {
   return useStore((s) => (s.settings["trading.mode"] ?? "practice") === "live");
 }

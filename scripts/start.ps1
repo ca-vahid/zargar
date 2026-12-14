@@ -6,7 +6,7 @@
 #                                working entries/exits, venue orders) - the readiness check refuses otherwise
 #   scripts\start.ps1 -NoBuild   skip the frontend rebuild check
 #   scripts\start.ps1 -NoDiscord skip the experimental Discord intake window
-#   scripts\start.ps1 -NoIngest  skip the EM ingestion worker window (video transcription)
+#   EM ingestion stays off in the standard Scout and Tips deployment.
 #   scripts\stop.ps1             stop the server + helpers (run it from the terminal that OWNS the
 #                                process; a non-elevated shell can then start.ps1 -Detach and own it)
 #
@@ -35,7 +35,7 @@ param(
   [switch]$Detach,
   [switch]$NoBuild,
   [switch]$NoDiscord,
-  [switch]$NoIngest,
+  [switch]$NoIngest = $true,  # Scout and Tips profile: retire the separate EM worker
   [switch]$AllowElevated
 )
 $ErrorActionPreference = "Stop"
@@ -77,7 +77,7 @@ function Start-DiscordIntake {
 
 # EM method ingestion worker (docs	echniques\enhanced-market\INGESTION-PLAN.md):
 # transcribes the author's pre-trading videos for the EnhancedMarket pipeline.
-# Own window, own venv (backend\.venv-ingest). EM-only; -NoIngest skips it.
+# Legacy EM helper kept for older deployments. Disabled by default.
 function Stop-EmIngest {
   try {
     Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |

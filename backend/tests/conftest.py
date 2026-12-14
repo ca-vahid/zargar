@@ -18,6 +18,7 @@ def make_test_config(**overrides) -> AppConfig:
     defaults = dict(
         database_url=TEST_DB_URL,
         broker="sim",
+        quote_source="sim",        # deterministic even when the shell has a production quote provider
         sim_tick_interval=0.03,
         sim_seed=42,
         sim_history_minutes=30,

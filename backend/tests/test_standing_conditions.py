@@ -37,6 +37,8 @@ def test_bad_specs_are_refused():
 
 
 async def test_a_conditions_buy_waits_then_fires_and_expires_after_the_window(rig, monkeypatch):  # noqa: F811
+    # The scenario uses a historical session. Arm and tick against the same date.
+    monkeypatch.setattr("zargar.execution.standing.today_et", lambda now=None: NOW.date().isoformat())
     eng, svc = rig
     await _quote(eng, "CND")
     move = {"pct": 0.0}

@@ -7,6 +7,7 @@ transient market state, not decisions.
 from __future__ import annotations
 
 import datetime as dt
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -25,6 +26,7 @@ ORDER_ACCEPTED = "OrderAccepted"
 ORDER_FILL = "OrderFill"
 ORDER_FILLED = "OrderFilled"
 ORDER_CANCELLED = "OrderCancelled"
+ORDER_CANCEL_UNCONFIRMED = "OrderCancelUnconfirmed"
 ORDER_BRACKET_SKIPPED = "OrderBracketSkipped"   # a managed position owns the entry: no bracket children (2026-09-15)
 ORDER_REJECTED = "OrderRejected"
 ORDER_EXPIRED = "OrderExpired"
@@ -166,6 +168,28 @@ CHAT_THREAD_CREATED = "ChatThreadCreated"
 CHAT_TOOL_CALLED = "ChatToolCalled"
 
 
+def statement_income_key(payload: dict) -> str | None:
+    """Scope by portfolio at the caller. A statement export digest is provenance, not identity."""
+    if payload.get("source") != "ibkr_statement":
+        return None
+    if payload.get("incomeKey"):
+        return str(payload["incomeKey"])
+    if not payload.get("statementSha256") or not payload.get("symbol") or not payload.get("effectiveDate"):
+        return None
+    try:
+        amount = Decimal(str(payload["cashDelta"]))
+        day = dt.date.fromisoformat(payload["effectiveDate"]).isoformat()
+    except (KeyError, ValueError, InvalidOperation, TypeError):
+        return None
+    if not amount.is_finite() or not amount:
+        return None
+    # The historical import was a USD distribution. Distinct identical payments
+    # on one day must supply their own immutable broker transaction keys.
+    currency = str(payload.get("currency") or "USD").strip().upper()
+    symbol = str(payload["symbol"]).strip().upper()
+    return f"distribution|{day}|{symbol}|{currency}|{amount.normalize():f}"
+
+
 class Journal:
     def __init__(self, session_factory: async_sessionmaker, bus: Bus) -> None:
         self._sf = session_factory
@@ -188,27 +212,31 @@ class Journal:
             except Exception:   # the contract layer must never block a journal write
                 pass
         async with self._sf() as session:
-            evt = Event(
-                type=type_,
-                aggregate_type=aggregate_type,
-                aggregate_id=aggregate_id,
-                portfolio_id=portfolio_id,
-                payload=payload,
-                ts=dt.datetime.now(dt.timezone.utc),
-            )
-            session.add(evt)
+            evt = self.stage(session, type_, payload, aggregate_type=aggregate_type,
+                             aggregate_id=aggregate_id, portfolio_id=portfolio_id)
             await session.commit()
-            record = {
-                "id": evt.id,
-                "ts": evt.ts.isoformat(),
-                "type": type_,
-                "aggregateType": aggregate_type,
-                "aggregateId": aggregate_id,
-                "portfolioId": portfolio_id,
-                "payload": payload,
-            }
+        return self.publish(evt)
+
+    @staticmethod
+    def stage(session, type_, payload, *, aggregate_type, aggregate_id, portfolio_id):
+        """Add to the caller's unit of work. Publish only after the commit succeeds."""
+        if type_ == "PortfolioAdjusted":
+            key = statement_income_key(payload)
+            if key:
+                payload = {**payload, "incomeKey": key}
+        evt = Event(type=type_, payload=payload, aggregate_type=aggregate_type,
+                    aggregate_id=aggregate_id, portfolio_id=portfolio_id, ts=dt.datetime.now(dt.timezone.utc))
+        session.add(evt)
+        return evt
+
+    def publish(self, evt: Event) -> dict:
+        record = {"id": evt.id, "ts": evt.ts.isoformat(), "type": evt.type,
+                  "aggregateType": evt.aggregate_type, "aggregateId": evt.aggregate_id,
+                  "portfolioId": evt.portfolio_id, "payload": evt.payload}
         self._bus.publish(topics.EVENTS, record)
         return record
+
+
 AUTH_SIGN_IN = "AuthSignIn"
 
 # EOD-01 (2026-09-14): the Discord pipe's liveness is journaled, not inferred from API health

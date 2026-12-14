@@ -190,3 +190,19 @@ async def test_archived_book_leaves_lists_and_totals_but_stays_addressable(engin
     assert any(q["id"] == pid for q in engine.positions.portfolios(include_archived=True))
     p = await engine.positions.set_archived(pid, False)
     assert p["archived"] is False and any(q["id"] == pid for q in engine.positions.portfolios())
+
+
+async def test_boot_quote_list_excludes_expired_history_only(engine, monkeypatch):
+    import datetime as dt
+    from zargar.portfolio import ET
+
+    day = dt.datetime.now(ET).date()
+    symbols = ["EXAM" + (day + dt.timedelta(days=i)).strftime("%y%m%d") + "C00100000"
+               for i in (-1, 0, 1)]
+    positions = [dict(symbol=name, secType="OPT", qty=qty) for name, qty in zip(symbols, (0, 1, 1))]
+    positions.append(dict(symbol="EXAM", secType="STK", qty=2))
+    monkeypatch.setattr(engine.positions, "positions_list", lambda: positions)
+    subscriptions = await engine._startup_symbols()
+    assert symbols[0] not in subscriptions
+    assert set([*symbols[1:], "EXAM"]).issubset(subscriptions)
+    assert len(positions) == 4

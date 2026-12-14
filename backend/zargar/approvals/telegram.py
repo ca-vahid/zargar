@@ -111,15 +111,22 @@ class TelegramBot:
             await self._client.aclose()
 
     # ------------------------------------------------------------- outbound
-    async def send(self, text: str, reply_markup: dict | None = None) -> None:
+    async def send(self, text: str, reply_markup: dict | None = None) -> bool:
+        """Return true only when Telegram acknowledges the message."""
         assert self._client is not None
         payload = {"chat_id": self._chat_id, "text": text, "parse_mode": "HTML"}
         if reply_markup:
             payload["reply_markup"] = reply_markup
         try:
-            await self._client.post(f"{self._base}/sendMessage", json=payload)
-        except httpx.HTTPError:
-            log.warning("telegram send failed", exc_info=True)
+            response = await self._client.post(f"{self._base}/sendMessage", json=payload)
+            data = response.json() if response.is_success else None
+            if isinstance(data, dict) and data.get("ok") is True:
+                return True
+        except (httpx.HTTPError, ValueError):
+            pass
+        # The request URL includes the bot token. Never log it on failure.
+        log.warning("telegram send failed")
+        return False
 
     async def _proposal_notifier(self) -> None:
         async with self.engine.bus.subscription(topics.PROPOSALS) as q:
@@ -226,12 +233,15 @@ class TelegramBot:
         return "\n".join(lines)
 
 
-async def attach_telegram(engine) -> None:
+def telegram_configured(engine) -> bool:
     config = engine.config
-    if not (config.telegram_bot_token and config.telegram_chat_id
-            and engine.settings.get("telegram.enabled")):
+    return bool(config.telegram_bot_token and config.telegram_chat_id
+                and engine.settings.get("telegram.enabled"))
+
+
+async def attach_telegram(engine) -> None:
+    if not telegram_configured(engine) or getattr(engine, "telegram", None):
         return
-    if getattr(engine, "telegram", None):
-        return
+    config = engine.config
     engine.telegram = TelegramBot(engine, config.telegram_bot_token, config.telegram_chat_id)
     await engine.telegram.start()

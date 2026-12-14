@@ -15,7 +15,6 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from .. import events as ev
 from ..brokers.yahoo import RANGE_TFS, YahooQuoteFeed, search_symbols
 from ..auth import COOKIE, AuthError, AuthService, client_class, cookie_kwargs, normalize_client
 from ..config import AppConfig
@@ -44,15 +43,18 @@ def create_app(config: AppConfig, engine: Engine | None = None) -> FastAPI:
         from ..technique.service import attach_technique_layer
         await attach_technique_layer(eng)
         from ..techniques.flow.service import attach_flow_layer
-        attach_flow_layer(eng)
+        if "flow" not in eng.retired:
+            attach_flow_layer(eng)
         from ..techniques.scout.service import attach_scout_layer
-        attach_scout_layer(eng)                 # research only: registers the daily job, places no orders
+        attach_scout_layer(eng)                 # research jobs and explicitly enabled paper routing
         from ..techniques.tip.runner import attach_tip_runner
         await attach_tip_runner(eng)
         from ..techniques.team2.runner import attach_team2_runner
-        await attach_team2_runner(eng)
+        if "team2" not in eng.retired:
+            await attach_team2_runner(eng)
         from ..techniques.options_cartel.observer import attach_cartel_observer
-        await attach_cartel_observer(eng)
+        if "options_cartel" not in eng.retired:
+            await attach_cartel_observer(eng)
         from ..desk import attach_desk
         attach_desk(eng)                      # morning report + roll watchdog + nightly soak
         from ..execution.standing import attach as attach_standing
@@ -79,6 +81,20 @@ def create_app(config: AppConfig, engine: Engine | None = None) -> FastAPI:
     app = FastAPI(title="Zargar", version="0.1.0", lifespan=lifespan)
     app.state.engine = eng
     app.state.hub = hub
+
+    if eng.retired:
+        from fastapi.responses import JSONResponse as RetiredResponse
+
+        @app.middleware("http")
+        async def retired_desk_writes(request, call_next):
+            path = request.url.path.rstrip("/")
+            # Shared history, position management and active Tips plan controls remain available.
+            retired_path = path.startswith(("/api/team2/", "/api/flow/", "/api/options-cartel/",
+                                            "/api/options_cartel/", "/api/technique/", "/api/chat/"))
+            if request.method in {"POST", "PUT", "PATCH"} and retired_path:
+                if not path.startswith("/api/technique/armed/") and not path.endswith("/cancel"):
+                    return RetiredResponse({"detail": "Technique retired. History remains available."}, status_code=409)
+            return await call_next(request)
 
     app.add_middleware(
         CORSMiddleware,
@@ -111,7 +127,7 @@ def create_app(config: AppConfig, engine: Engine | None = None) -> FastAPI:
 
     @app.get("/api/auth/config")
     async def auth_config():
-        return auth_svc.public_config()
+        return {**auth_svc.public_config(), "readOnlyPreview": bool(getattr(eng, "read_only_preview", False))}
 
     @app.get("/api/auth/me")
     async def auth_me(request: Request):

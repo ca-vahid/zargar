@@ -31,8 +31,8 @@ async def eng(fresh_db):
     await e.stop()
 
 
-async def _paper(e):
-    p = Portfolio(id=uuid.uuid4().hex, name="Tips IBKR Paper", kind="paper", base_currency="USD",
+async def _paper(e, kind="paper"):
+    p = Portfolio(id=uuid.uuid4().hex, name=f"Test IBKR {kind}", kind=kind, base_currency="USD",
                   starting_cash=0.0, cash=0.0)
     async with e.sf() as s:
         s.add(p)
@@ -42,6 +42,33 @@ async def _paper(e):
     await e.settings.set("ibkr.cash_currency", "CAD", journal=False)
     await e.settings.set("ibkr.convert_currencies", True, journal=False)
     return p.id
+
+
+async def test_wrong_or_unknown_gateway_cannot_overwrite_a_book(eng, monkeypatch):
+    from unittest.mock import AsyncMock
+    pid = await _paper(eng)
+    eng.ibkr = FakeIbkr({"account": "U123", "cash": 5000, "positions": []})
+    write = AsyncMock()
+    monkeypatch.setattr(eng.positions, "sync_portfolio_state", write)
+    for summary, gateway in [("U123", "live"), (None, "paper"), ("DU1", None), ("DU1", "live")]:
+        eng.ibkr.st["account"] = summary
+        eng.ibkr.account_kind = lambda: gateway
+        assert await eng.sync_ibkr_account() is None
+    eng.ibkr.st["account"] = "DU1"
+    eng.ibkr.account_kind = lambda: "paper"
+
+    async def change_book(*args):
+        await eng.settings.set("ibkr.portfolio_id", "", journal=False)
+        return 0
+
+    monkeypatch.setattr(eng, "_ibkr_unreflected_buys", change_book)
+    assert await eng.sync_ibkr_account() is None
+    write.assert_not_awaited()
+    assert eng.positions.portfolio(pid)["cash"] == 0
+    real = await _paper(eng, "live")
+    assert await eng.sync_ibkr_account() is None
+    assert eng.settings.get("ibkr.portfolio_id") == real
+    write.assert_not_awaited()
 
 
 async def test_cad_cash_is_converted_into_the_usd_book(eng, monkeypatch):

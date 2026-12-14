@@ -31,8 +31,8 @@ async def escalate(eng, title: str, text: str, *, tag: str, level: str = "critic
     tg = getattr(eng, "telegram", None)
     if tg is not None:
         try:
-            await tg.send(f"{'⚠' if level == 'critical' else 'ℹ'} <b>{html.escape(title)}</b>\n{html.escape(text[:1500])}")
-            sent["telegram"] = True
+            accepted = await tg.send(f"{'⚠' if level == 'critical' else 'ℹ'} <b>{html.escape(title)}</b>\n{html.escape(text[:1500])}")
+            sent["telegram"] = accepted is True
         except Exception:
             log.warning("escalation telegram failed (%s)", tag, exc_info=True)
     return sent

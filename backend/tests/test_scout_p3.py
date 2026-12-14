@@ -528,6 +528,8 @@ async def test_attach_registers_the_p3_schedule(engine):
     assert [n for n in sorted(names) if n.startswith("scout_entry_")] == [
         "scout_entry_1000", "scout_entry_1015", "scout_entry_1030", "scout_entry_1045", "scout_entry_1100",
         "scout_entry_1115", "scout_entry_1130"]
+    assert sorted(t for name, t in names.items() if name.startswith("scout_limit_")) == [
+        f"{minute // 60:02}:{minute % 60:02}" for minute in range(11 * 60 + 45, 15 * 60 + 31, 15)]
     await engine.scout_service.stop()
     assert not [j for j in engine.scheduler.status() if j["name"].startswith("scout_")]
 

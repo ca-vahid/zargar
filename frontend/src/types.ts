@@ -88,6 +88,7 @@ export interface BrokerState {
   feed: string | null;
   feedConnected: boolean;
   ibkrConnected?: boolean;
+  paperGateway?: { configured: boolean; connected: boolean; syncedAt: string | null };
   snaptradeConnected?: boolean;
   quoteSource?: "yahoo" | "sim" | "ibkr" | string;
   /** the last IBKR account read (2026-10-05): account id, when, and the cash the account holds per currency */
@@ -909,9 +910,28 @@ export interface ScoutCandidate {
   evidence: Record<string, any>; gates: Record<string, ScoutGate>; config: Record<string, unknown>;
   verdicts: ScoutVerdict[]; entries: ScoutEntry[]; links: { label: string; url: string }[];
 }
+export interface PaperDiscrepancy {
+  ticker: string; entryDate: string; qty: number | null; reason: string;
+  observedAt?: string | null; brokerQty?: number | null;
+  observedStops?: {price: number; remaining: number; tif: string; status: string; localStatus: string | null}[] | null;
+}
+
+export interface TipDelivery {
+  ok: boolean; state: "live" | "delayed" | "stalled" | "unknown"; checkedAt: string;
+  reasons: string[]; warnings?: string[];
+  gateway: {frameAgeS?: number | null; lastMessageAt?: string | null; ledger?: {pending?: number} | null};
+}
+
 export interface ScoutLane {
   lane: string; label: string; portfolioId: string | null; entries: number; open: number; closed: number;
-  skipped: number; pending: number; realizedNet: number; openNet: number; totalNet: number; hitRate: number | null;
+  skipped: number; pending: number; realizedNet: number; openNet: number | null; totalNet: number | null; hitRate: number | null;
+  brokerResults?: { matched: number; closedNet: number | null; commissions: number | null; wins: number;
+    firstSession?: string | null; sessions?: number; lastFill?: string | null; skipCounts?: Record<string, number>;
+    closedDrawdown: number | null; sources: Record<string, {plans: number; filled: number}> };
+  unresolved?: number;
+  realizedEstimated?: boolean;
+  unresolvedTrades?: PaperDiscrepancy[];
+  brokerHeld?: { ticker: string; qty: number; price: number; observedAt: string }[];
   openTrades: ScoutEntry[]; closedTrades: ScoutEntry[];
 }
 // Scout agent (PLAN section 9)
@@ -920,6 +940,7 @@ export interface ScoutAgentPlan {
   targetsR: number[]; stopAtr: number; horizon: number; conviction: number | null; thesis: string; invalidation: string;
 }
 export interface ScoutAgentProposal {
+  tradeCheck?: {summary?: string} | null;
   ticker: string; candidateId?: string | null; twin?: { ticker: string | null; candidateId?: string | null; why?: string };
   check: { ok: boolean; ticker: string; reasons: string[]; notes: string[]; plan: ScoutAgentPlan | null;
     evidence: { resultId: string; quote: string; point: string }[];
@@ -937,6 +958,11 @@ export interface ScoutAgentLaneStats {
 }
 export interface ScoutAgentDiff { diff: number | null; lo: number | null; hi: number | null; sessions: number; nA: number; nB: number }
 export interface ScoutAgentView {
+  readOnlyPreview?: boolean;
+  paper?: {lane: ScoutLane | null; routeWarning: string | null};
+  limitEnd?: string;
+  alertsEnabled?: boolean; paired?: boolean; paperMode?: string; lastPaperSync?: string | null;
+  permission?: {id: string; portfolioId: string; lane: string; cap: number; risk: number; expires: string; symbol: string | null; orderId: string | null} | null;
   runs: ScoutAgentRun[]; lanes: ScoutLane[]; enabled: boolean;
   lessons: { id: string; text: string; cases: string[]; status: string; effectiveFrom: string; retiredFrom: string | null; reviewDay: string }[];
   scorecard: { lanes: Record<string, ScoutAgentLaneStats>; vsScreen: ScoutAgentDiff; gptVsRandom: ScoutAgentDiff;
@@ -951,7 +977,7 @@ export interface ScoutReport {
   entries: { ticker: string; book: string; status: string; reason: string | null }[];
   exits: { ticker: string; book: string; exitReason: string | null; netPnl: number | null }[];
   lanes: { lane: string; label: string; entries: number; open: number; closed: number; realizedNet: number;
-    openNet: number; totalNet: number; hitRate: number | null }[];
+    openNet: number | null; totalNet: number | null; unresolved?: number; hitRate: number | null }[];
   llm: { total: number; budgetUsd: number; byLane: Record<string, { usd: number; calls: number }> };
 }
 export interface ScoutStatus {

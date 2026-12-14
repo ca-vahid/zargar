@@ -1,4 +1,5 @@
 import { useWorkspace } from "../lib/workspace";
+import { useTechniques } from "../lib/techniques";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, getAuthToken, setAuthToken } from "../lib/api";
 import { useStore } from "../store";
@@ -299,14 +300,18 @@ function AccountPanel() {
 }
 
 export function SettingsPage() {
+  const retired = useTechniques().filter(t => t.retired).map(t => t.id);
+  const emActive = !retired.includes("enhanced_market");
+  const teamActive = !retired.includes("team2");
+  const openPage = useStore(s => s.setPage);
   const broker = useStore((s) => s.broker);
   const allPortfolios = useStore((s) => s.portfolios);
   const mode = useWorkspace();   // the VIEW (W6.5) - not real-order routing
   // the account list follows the trading mode (set in the top banner):
-  // practice -> simulator accounts, LIVE -> real/paper accounts
+  // Default tickets target simulation or real money. Paper automation is configured separately.
   const portfolios = useMemo(
     () => allPortfolios.filter((p) =>
-      mode === "live" ? p.kind === "live" || p.kind === "paper" : p.kind === "sim"),
+      mode === "live" ? p.kind === "live" : p.kind === "sim"),
     [allPortfolios, mode]);
   const patch = usePatch();
   const defaultPortfolio = useStore((s) => s.settings["trading.default_portfolio"]);
@@ -334,14 +339,24 @@ export function SettingsPage() {
     };
     grid.addEventListener("click", onClick);
     return () => grid.removeEventListener("click", onClick);
-  }, [isPhone]);
+  }, [isPhone, emActive, teamActive]);
 
   return (
     <div className="settings-page">
       <h2 className="page-title">Settings</h2>
       <AccountPanel />
       <MobilePanel />
-      <div className="panel mb settings-automation">
+      {!emActive && (
+        <div className="panel mb">
+          <div className="panel-head">Active techniques</div>
+          <div className="panel-body delivery-line">
+            <button className="ghost-btn" onClick={() => openPage("scout")}>Scout controls</button>
+            <button className="ghost-btn" onClick={() => openPage("inbox")}>Discord Tips</button>
+            <button className="link-btn" onClick={() => openPage("journal")}>Retired techniques in Journal</button>
+          </div>
+        </div>
+      )}
+      {emActive && <div className="panel mb settings-automation">
         <div className="panel-head">🌙 Evening automation
           <span className="sub">the daily ritual, hands-free: after the close, build tomorrow's graded sheet — and optionally analyst-check the A's</span></div>
         <div className="panel-body">
@@ -362,7 +377,7 @@ export function SettingsPage() {
           <SheetUniverse />
             <ExtraUniverse />
         </div>
-      </div>
+      </div>}
       <div className="settings-grid" ref={gridRef}>
         <div className="panel">
           <div className="panel-head">Trading &amp; risk
@@ -403,7 +418,7 @@ export function SettingsPage() {
           </div>
         </div>
 
-        <div className="panel">
+        {emActive && <div className="panel">
           <div className="panel-head">Technique &amp; LLM
             <span className="sub">EnhancedMarket pipeline + model effort</span></div>
           <div className="panel-body">
@@ -441,8 +456,7 @@ export function SettingsPage() {
             <ListRow k="technique.scan.symbols" label="Watch-list scan symbols"
               hint='used by Scan now → "Watch list" — a live read not tied to the sheet' />
           </div>
-        </div>
-
+        </div>}
         <div className="panel">
           <div className="panel-head">Auto-trading (Arm)
             <span className="sub">how armed plans place and manage orders — shared by EVERY technique (a tip-specific override in Tips below wins); the default mode lives in Evening automation above</span></div>
@@ -472,6 +486,7 @@ export function SettingsPage() {
             </Cells>
             <ToggleRow k="technique.arm.skip_wide_spread" label="Skip options with a wide spread" hint="avoids contracts that lose money the moment you enter (T5.4) — the entry fallback above can buy shares instead" />
             <ToggleRow k="technique.arm.skip_elevated_iv" label="Skip options with high volatility" hint="avoids IV-crush (T5.3); off by default" />
+            {emActive && <>
             <Group>EM live entry authority</Group>
             <Cells>
               <SelCell k="techniques.enhanced_market.fire_decision_mode" label="EM live entry decision"
@@ -481,20 +496,21 @@ export function SettingsPage() {
                 hint="evidence only, never a trading decision: off, or an after-close command that records an AI opinion on each frozen decision"
                 options={[{ value: "off", label: "off" }, { value: "after_close", label: "after close (evidence only)" }]} />
             </Cells>
+            </>}
             <ToggleRow k="technique.arm.use_critic" label="AI double-check before auto-buying (legacy mode / other desks)" hint="only applies when a technique's live entry decision is the legacy awaited critic; EM in deterministic mode ignores it" />
             <ToggleRow k="risk.halt_allows_exits" label="Kill switch still lets you sell" hint="ON (recommended): the halt stops new buys but stops/flatten can still close a position so you're never trapped" />
             <ToggleRow k="technique.arm.allow_live_auto" label="Allow auto-trade on REAL accounts" hint="off by default; auto on real money also needs LIVE mode and a per-plan tick" />
-            <Cells>
+            {emActive && <Cells>
               <NumCell k="techniques.enhanced_market.daily_loss_halt_pct" label="Day loss pause (% of book)" step={1}
                 hint="once EM's realised + open loss on a book crosses this, all its plans on that book pause for the day (0 = off); the book breaker in Risk sits above every technique's number" />
-            </Cells>
+            </Cells>}
             <Group>Experiments</Group>
             <ToggleRow k="technique.arm.midday_trading" label="Trade during mid-day (R6.3 experiment)"
               hint="normally 10:30–14:45 ET is watch-only; ON lets armed triggers fire mid-day. Fires carry window=midday so outcomes stay separable — the experiment lives in TRADING-RULES 1.7" />
           </div>
         </div>
 
-        <div className="panel">
+        {teamActive && <div className="panel">
           <div className="panel-head">Team2 technique
             <span className="sub">Casey/@Team2Trading's 0DTE index method — its own read, its own 0DTE policy; the shared order/exit machinery above still applies</span></div>
           <div className="panel-body">
@@ -559,8 +575,7 @@ export function SettingsPage() {
             </Cells>
             <ToggleRow k="techniques.team2.target_exit" label="Sell at target" hint="the pre-planned next level closes the rest of the position on touch" />
           </div>
-        </div>
-
+        </div>}
         <div className="panel">
           <div className="panel-head">Tips technique
             <span className="sub">the tip pipeline's own knobs — the shared order/exit machinery above still applies unless a tip-specific override is set</span></div>

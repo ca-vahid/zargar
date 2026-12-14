@@ -26,19 +26,8 @@ from .events import Journal
 from .marketdata import QuoteCache
 from .models import Execution, Order
 from .options import occ
-from .portfolio import PositionKeeper
+from .portfolio import PositionKeeper, publish_committed
 from .risk import RiskGate
-
-
-class SubmitUncertain(Exception):
-    """The order was written ahead and handed to the venue, and the venue's answer never arrived (F, 2026-09-14):
-    the outcome is UNKNOWN, not a failure. Carries the order id so the caller keeps the submission identity and
-    the exposure reservation until the venue's records reconcile it. Never retried as a fresh order."""
-
-    def __init__(self, order_id: str, cause: BaseException) -> None:
-        super().__init__(f"submission outcome unknown for order {order_id}: {type(cause).__name__}: {cause}")
-        self.order_id = order_id
-        self.cause = cause
 
 
 class SubmitUncertain(Exception):
@@ -220,6 +209,9 @@ class OrderManager:
         self._executor_for = executor_for
         self._ensure_symbol = ensure_symbol
         self._report_lock = asyncio.Lock()
+        self.retired = frozenset()
+        self.paired = False
+        self.gateway_block = lambda portfolio: None
         # set by the PositionManager: a fully filled entry that a managed position
         # already owns spawns NO bracket children (one exit authority, 2026-09-15)
         self.bracket_guard: Callable[[str], bool] | None = None
@@ -275,6 +267,31 @@ class OrderManager:
             # the manager holds it the same way and it runs once the gateway is back.
             return f"no connected execution venue for '{kind}' portfolio (gateway logged out?)"
         return self._kind_mismatch(kind, executor, reduce_only=True)
+
+    def entry_block(self, portfolio, *techniques):
+        if self.retired.intersection(techniques):
+            return "Technique retired. Only exits are permitted."
+        if "scout" in techniques and portfolio.get("kind") == "live":
+            return "Scout cannot submit directly to a real account. Use a confirmed standing authorization."
+        mode = self._settings.get("trading.mode", "practice")
+        kind = portfolio["kind"]
+        allowed = kind in ("shadow", "sim") and mode in ("practice", "live")
+        if kind == "paper":
+            paper = self._settings.get("trading.paper_mode", "follow")
+            allowed = paper == "on" or (paper == "follow" and not self.paired and mode == "live")
+            if paper == "scout":
+                allowed = (self.paired and techniques == ("scout",)
+                           and self._settings.get("techniques.scout.paper_enabled") is True
+                           and bool(portfolio.get("id"))
+                           and portfolio["id"] == self._settings.get("techniques.scout.paper_portfolio_id")
+                           == self._settings.get("ibkr.paper_portfolio_id"))
+                if not allowed:
+                    return "Independent paper entries are restricted to Scout on its linked paper account"
+        elif kind == "live":
+            allowed = mode == "live"
+        if not allowed:
+            return f"trading.mode={mode} blocks orders on a '{kind}' portfolio"
+        return self.gateway_block(portfolio)
 
     async def place(self, intent: OrderIntent, *, before_submit: Callable[[], None] | None = None) -> dict:
         await self._ensure_symbol(intent.symbol)
@@ -391,7 +408,6 @@ class OrderManager:
                 reject_reason="bracket orders are not supported on SnapTrade venues")
 
         # ---- routing gate ----------------------------------------------------
-        mode = str(self._settings.get("trading.mode", "practice"))
         kind = portfolio["kind"]
         if intent.dry_run:
             est = self._estimate_price(intent)
@@ -409,20 +425,10 @@ class OrderManager:
                 px = intent.limit_price or intent.stop_price or 0.0
                 mult = 100.0 if intent.sec_type == "OPT" else 1.0
                 self._risk.note_exposure(intent, float(intent.qty) * float(px or 0.0) * mult)
-        # practice: simulated venues only; live: everything (sim/shadow still
-        # fill on the simulator — live/paper route to their real venue)
-        allowed = {
-            "practice": {"sim", "shadow"},
-            "live": {"sim", "shadow", "paper", "live"},
-        }.get(mode, set())
-        # Reduce-only exits are exempt from the mode gate: switching the workspace
-        # to practice while a real account holds a position must never trap it —
-        # a reduce-only order can only CLOSE exposure (same reasoning as
-        # risk.halt_allows_exits for the kill switch).
-        if kind not in allowed and not intent.reduce_only:
-            return await self._transition(
-                order.id, OrderStatus.REJECTED_RISK, ev.ORDER_REJECTED,
-                reject_reason=f"trading.mode={mode} blocks orders on a '{kind}' portfolio")
+        block = None if intent.reduce_only else self.entry_block(portfolio, intent.technique_id)
+        if block:
+            return await self._transition(order.id, OrderStatus.REJECTED_RISK, ev.ORDER_REJECTED,
+                                          reject_reason=block)
         executor = self._executor_for(portfolio)
         # 2026-10-13: a venue whose health flag is only "the last status poll failed" (SnapTrade: stateless HTTP,
         # rate-limited polls) opts in to still being handed a CLOSING order - a throttled poll must never trap a
@@ -446,6 +452,11 @@ class OrderManager:
         # this check and executor.submit; the preceding risk/journal/DB work can
         # otherwise outlive a technique's executable quote or policy evidence.
         # Protective exits never depend on an entry-only guard.
+        if not intent.reduce_only:
+            block = self.entry_block(portfolio, intent.technique_id)
+            if block:
+                return await self._transition(order.id, OrderStatus.REJECTED_RISK, ev.ORDER_REJECTED,
+                                              reject_reason=block)
         if before_submit is not None and not intent.reduce_only:
             try:
                 checked = before_submit()
@@ -459,8 +470,16 @@ class OrderManager:
                 return await self._transition(order.id, OrderStatus.REJECTED_RISK, ev.ORDER_REJECTED,
                     reject_reason=f'Pre-submit validation failed: {exc}',
                     extra={'beforeSubmitRejected': True, **extra_out})
+        def final_gateway_check():
+            reason = self.entry_block(portfolio, intent.technique_id)
+            if reason:
+                raise ValueError(reason)
+            if before_submit is not None and (intent.source == "standing" or intent.technique_id == "scout"):
+                before_submit()
+
         try:
             await executor.submit(BrokerOrder(
+                preflight=final_gateway_check if self.paired and not intent.reduce_only else None,
                 id=order.id, symbol=order.symbol, sec_type=order.sec_type,
                 side=OrderSide(order.side), qty=order.qty,
                 order_type=OrderType(order.order_type),
@@ -530,13 +549,9 @@ class OrderManager:
                                           extra={"risk": verdict.to_dict()}) for o in rows]
             return {"gid": gid, "legs": out, "status": "REJECTED_RISK", "reason": reason}
 
-        mode = str(self._settings.get("trading.mode", "practice"))
-        allowed = {"practice": {"sim", "shadow"},
-                   "live": {"sim", "shadow", "paper", "live"}}.get(mode, set())
-        # reduce-only pairs (closing a held spread) are exempt, as on the single-order path (W6.5, 2026-10-03)
         _closing = bool(long_intent.reduce_only and short_intent.reduce_only)
-        if portfolio["kind"] not in allowed and not _closing:
-            reason = f"trading.mode={mode} blocks orders on a '{portfolio['kind']}' portfolio"
+        reason = None if _closing else self.entry_block(portfolio, long_intent.technique_id, short_intent.technique_id)
+        if reason:
             out = [await self._transition(o.id, OrderStatus.REJECTED_RISK, ev.ORDER_REJECTED,
                                           reject_reason=reason) for o in rows]
             return {"gid": gid, "legs": out, "status": "REJECTED_RISK", "reason": reason}
@@ -560,6 +575,11 @@ class OrderManager:
             option_action=("BUY_TO_OPEN" if o.side == "BUY" else "SELL_TO_OPEN"),
         ) for o in rows]
         net = net_limit
+        reason = None if _closing else self.entry_block(portfolio, long_intent.technique_id, short_intent.technique_id)
+        if reason:
+            out = [await self._transition(o.id, OrderStatus.REJECTED_RISK, ev.ORDER_REJECTED,
+                                          reject_reason=reason) for o in rows]
+            return {"gid": gid, "legs": out, "status": "REJECTED_RISK", "reason": reason}
         try:
             await executor.submit_mleg(brokers, net_limit=net,
                                        price_effect=("DEBIT" if net > 0 else "CREDIT"), gid=gid)
@@ -592,10 +612,27 @@ class OrderManager:
                 held = await executor.cancel(order_id)
                 if held is not False:
                     return order_dict(order)  # final state arrives via report
-                # the executor no longer holds it (a restart emptied the sim book):
-                # an open order nobody can fill or cancel must not stay open forever
+                if portfolio.get("kind") not in ("sim", "shadow"):
+                    # A different session can see no local trade while the broker
+                    # still holds a GTC stop. Only a venue report can retire it.
+                    reason = "Order missing from the connected executor. Verify broker status."
+                    await self._journal.append(ev.ORDER_CANCEL_UNCONFIRMED,
+                                               {"orderId": order_id, "symbol": order.symbol, "reason": reason},
+                                               aggregate_type="order", aggregate_id=order_id,
+                                               portfolio_id=order.portfolio_id)
+                    async with self._sf() as session:
+                        current = await session.get(Order, order_id)
+                    result = order_dict(current)
+                    if current.status in OPEN_STATUSES:
+                        result["cancelWarning"] = reason
+                    return result
+                # A lost simulated order cannot fill outside this process.
                 return await self._transition(order_id, OrderStatus.CANCELLED, ev.ORDER_CANCELLED,
                                               reject_reason="not held by the executor (restart) - cancelled")
+            elif portfolio.get("kind") in ("paper", "live"):
+                result = order_dict(order)
+                result["cancelWarning"] = "No connected executor. Verify broker status."
+                return result
         if order.status == OrderStatus.NEW.value:
             return await self._transition(order_id, OrderStatus.CANCELLED, ev.ORDER_CANCELLED)
         return order_dict(order)
@@ -663,6 +700,9 @@ class OrderManager:
         Returns the (possibly clamped) report — None when nothing is booked —
         and the order ids to cancel OUTSIDE the report lock."""
         async with self._sf() as session:
+            # A replay must not even clamp a shadow lot or cancel siblings.
+            if await session.get(Execution, report.exec_id) is not None:
+                return None, []
             order = await session.get(Order, report.order_id)
         if order is None or order.side != "SELL":
             return report, []
@@ -706,53 +746,55 @@ class OrderManager:
         should be spawned (fully filled, has a bracket, not itself a child) —
         the caller spawns them outside the report lock."""
         async with self._sf() as session:
-            order = await session.get(Order, report.order_id)
+            order = await session.get(Order, report.order_id, with_for_update=True)
             if order is None:
                 return
-            exec_row = Execution(
-                id=report.exec_id, order_id=order.id, portfolio_id=order.portfolio_id,
-                symbol=order.symbol, side=order.side, qty=report.fill_qty,
-                price=report.fill_price, commission=report.commission,
-                ts=dt.datetime.fromtimestamp(report.ts/1000, dt.UTC),
-            )
-            session.add(exec_row)
-            if report.evidence:
-                from .models import ExecutionEvidence
-                await session.flush()
-                session.add(ExecutionEvidence(execution_id=report.exec_id, evidence=report.evidence))
-            prev_filled = order.filled_qty or 0.0
-            prev_avg = order.avg_fill_price or 0.0
-            new_filled = prev_filled + report.fill_qty
-            order.avg_fill_price = (
-                (prev_filled * prev_avg + report.fill_qty * report.fill_price) / new_filled
-                if new_filled > 0 else None)
-            order.filled_qty = new_filled
-            fully = new_filled >= order.qty - 1e-9
-            order.status = OrderStatus.FILLED.value if fully else OrderStatus.PARTIALLY_FILLED.value
-            # Positions must be current before the order becomes observable as
-            # (PARTIALLY_)FILLED — readers treat FILLED as "effects applied".
-            await self._positions.apply_fill(
-                order.portfolio_id, order.symbol, order.sec_type, order.side,
-                report.fill_qty, report.fill_price, report.commission)
-            await session.commit()
-            odict = order_dict(order)
+            if await session.get(Execution, report.exec_id) is not None:
+                return
+            async with self._positions.write_locks[order.portfolio_id]:
+                exec_row = Execution(
+                    id=report.exec_id, order_id=order.id, portfolio_id=order.portfolio_id,
+                    symbol=order.symbol, side=order.side, qty=report.fill_qty,
+                    price=report.fill_price, commission=report.commission,
+                    ts=dt.datetime.fromtimestamp(report.ts/1000, dt.UTC),
+                )
+                session.add(exec_row)
+                if report.evidence:
+                    from .models import ExecutionEvidence
+                    await session.flush()
+                    session.add(ExecutionEvidence(execution_id=report.exec_id, evidence=report.evidence))
+                prev_filled = order.filled_qty or 0.0
+                prev_avg = order.avg_fill_price or 0.0
+                new_filled = prev_filled + report.fill_qty
+                order.avg_fill_price = (
+                    (prev_filled * prev_avg + report.fill_qty * report.fill_price) / new_filled
+                    if new_filled > 0 else None)
+                order.filled_qty = new_filled
+                fully = new_filled >= order.qty - 1e-9
+                order.status = OrderStatus.FILLED.value if fully else OrderStatus.PARTIALLY_FILLED.value
+                change = await self._positions.stage_fill(
+                    session, order.portfolio_id, order.symbol, order.sec_type, order.side,
+                    report.fill_qty, report.fill_price, report.commission)
+                metadata = dict(aggregate_type="order", aggregate_id=order.id, portfolio_id=order.portfolio_id)
+                fill_event = self._journal.stage(session, ev.ORDER_FILL, {
+                    "qty": report.fill_qty, "price": report.fill_price, "commission": report.commission,
+                    "executionId": report.exec_id, "executedAt": report.ts, "evidence": report.evidence}, **metadata)
+                done_event = self._journal.stage(session, ev.ORDER_FILLED,
+                    {"avgFillPrice": order.avg_fill_price, "qty": order.filled_qty}, **metadata) if fully else None
+                await session.commit()
+                # No await between commit and updating the hot risk mirror.
+                self._positions.apply_committed_fill(change)
+                publish_committed(self._journal.publish, fill_event)
+                if done_event is not None:
+                    publish_committed(self._journal.publish, done_event)
+                odict = order_dict(order)
 
-        await self._journal.append(
-            ev.ORDER_FILL,
-            {"qty": report.fill_qty, "price": report.fill_price, "commission": report.commission,
-             "executionId": report.exec_id, "executedAt": report.ts, "evidence": report.evidence},
-            aggregate_type="order", aggregate_id=order.id, portfolio_id=order.portfolio_id)
-        if fully:
-            await self._journal.append(
-                ev.ORDER_FILLED, {"avgFillPrice": order.avg_fill_price, "qty": order.filled_qty},
-                aggregate_type="order", aggregate_id=order.id, portfolio_id=order.portfolio_id)
-
-        self._bus.publish(topics.EXECUTIONS, {
+        publish_committed(self._bus.publish, topics.EXECUTIONS, {
             "id": report.exec_id, "orderId": order.id, "portfolioId": order.portfolio_id,
             "symbol": order.symbol, "side": order.side, "qty": report.fill_qty,
             "price": report.fill_price, "commission": report.commission, "ts": report.ts,
         })
-        self._bus.publish(topics.ORDERS, odict)
+        publish_committed(self._bus.publish, topics.ORDERS, odict)
 
         if fully and order.bracket and not order.parent_id:
             return order          # caller spawns the children OUTSIDE the report lock
@@ -862,7 +904,6 @@ class OrderManager:
         open a minute later had no quote to fill against, and filling it at
         whatever prints after the restart would be a chase (T4.1). Real venues
         keep their own books; this is only for executors that expose restore()."""
-        import time as _time
         restored: list[str] = []
         cancelled: list[str] = []
         cancel_reasons: dict[str, str] = {}
@@ -870,6 +911,19 @@ class OrderManager:
             rows = (await session.execute(select(Order).where(Order.status.in_(OPEN_STATUSES)))).scalars().all()
         for order in rows:
             portfolio = self._positions.portfolio(order.portfolio_id) or {}
+            if portfolio.get("kind") not in ("sim", "shadow"):
+                continue  # A simulator restart cannot cancel or recover orders at a broker.
+            if order.technique in self.retired:
+                held = float(self._positions.position_qty(order.portfolio_id, order.symbol, order.sec_type) or 0)
+                remaining = float(order.qty) - float(order.filled_qty or 0)
+                reduces = (0 < remaining <= abs(held) and
+                           ((order.side == "SELL" and held > 0) or (order.side == "BUY" and held < 0)))
+                if not reduces:
+                    why = "retired technique - simulator entry not reactivated"
+                    await self._transition(order.id, OrderStatus.CANCELLED, ev.ORDER_CANCELLED, reject_reason=why)
+                    cancelled.append(order.id)
+                    cancel_reasons[order.id] = why
+                    continue
             if portfolio.get("archived"):
                 # a retired book trades nothing: its resting orders are cancelled, not re-seated
                 await self._transition(order.id, OrderStatus.CANCELLED, ev.ORDER_CANCELLED,
@@ -902,7 +956,7 @@ class OrderManager:
         return {"restored": restored, "cancelled": cancelled}
 
     async def list_orders(
-        self, portfolio_id: str | None = None, open_only: bool = False, limit: int = 200
+        self, portfolio_id: str | None = None, open_only: bool = False, limit: int | None = 200
     ) -> list[dict]:
         async with self._sf() as session:
             stmt = select(Order).order_by(Order.created_at.desc()).limit(limit)

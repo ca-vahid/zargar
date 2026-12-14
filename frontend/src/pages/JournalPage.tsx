@@ -15,7 +15,8 @@ const GROUPS: Record<string, string[]> = {
     "DailyLossHalt", "DailyDriftWarning"],
   signals: ["ContentReceived", "SignalExtracted", "SignalVerified", "SignalVerificationFailed",
     "ProposalCreated", "ProposalApproved", "ProposalRejected", "ProposalExpired"],
-  broker: ["BrokerConnected", "BrokerDisconnected", "BrokerSync", "BrokerSyncMismatch", "DayAnchorShifted",
+  scout: ["ScoutPermission", "ScoutIdeaAlert", "ScoutPaperBlocked", "ScoutEntry", "ScoutDailyReport"],
+  broker: ["OrderCancelUnconfirmed", "GatewayReportRefused", "IbkrSyncSkipped", "BrokerConnected", "BrokerDisconnected", "BrokerSync", "BrokerSyncMismatch", "DayAnchorShifted",
     "PositionReconciled", "BrokerOrderLinked", "BrokerSubmitUnknown", "BrokerageAccountLinked"],
   system: ["SettingChanged", "BrokerConnected", "BrokerDisconnected", "PositionUpdated"],
 };
@@ -41,7 +42,29 @@ function summarize(e: JournalEvent): string {
   }
 }
 
+interface ArchiveRow {
+  id: string; label: string; recordCount: number; planCounts: Record<string, number>;
+  recent: { id: string; at: string; symbol: string; outcome: string }[];
+}
+
+export function TechniqueArchive({ id }: { id?: string }) {
+  const state = useAsync(() => api.get<ArchiveRow[]>("/api/techniques/archive"), []);
+  if (state.loading) return <Spinner label="Loading archive…" />;
+  if (state.error) return <ErrorState message="Archive unavailable" onRetry={state.reload} />;
+  const rows = (state.data ?? []).filter(d => !id || d.id === id);
+  if (!rows.length) return <div className="muted">{id ? "No recent records." : "No archived techniques."}</div>;
+  return <div className="tech-archive-list">{rows.map(d => <section key={d.id}>
+    <h3>{d.label}</h3>
+    <div>{d.recordCount} {d.id === "flow" ? "reads" : "runs"}</div>
+    <div className="muted">{Object.entries(d.planCounts).map(([state, n]) => n + " " + state).join(" · ")}</div>
+    {d.recent.map(row => <div className="tech-archive-row" key={row.id}>
+      <span>{fmtDateTime(row.at)}</span> <b>{row.symbol}</b> <span>{row.outcome}</span>
+    </div>)}
+  </section>)}</div>;
+}
+
 export function JournalPage() {
+  const [archiveOpen, setArchiveOpen] = useState(false);
   const liveEvents = useStore((s) => s.events);
   const requestedGroup = useStore((s) => s.journalGroup);
   const clearJournalGroup = useStore((s) => s.clearJournalGroup);
@@ -92,6 +115,10 @@ export function JournalPage() {
   return (
     <div>
       <h2 className="page-title">Journal — the append-only audit trail</h2>
+      <details className="panel mb tech-archive" onToggle={e => setArchiveOpen(e.currentTarget.open)}>
+        <summary>Retired techniques · Recent records</summary>
+        {archiveOpen && <TechniqueArchive />}
+      </details>
       <div className="panel">
         <div className="panel-head">
           <div className="tabs">

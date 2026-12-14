@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
+from .events import statement_income_key
 from .models import Event, RawContent, Signal
 
 ET = ZoneInfo("America/New_York")
@@ -235,7 +236,7 @@ class DeskService:
         live_ws = (workspace == "live") if workspace else str(eng.settings.get("trading.mode", "practice")) == "live"
         # 2026-10-05 (user): paper money is never summed with real money - the live workspace shows REAL books
         # (kind live) by default and the IBKR paper book only when asked (scope=paper)
-        scope = "paper" if (live_ws and scope == "paper") else ("real" if live_ws else "practice")
+        scope = "paper" if scope == "paper" else ("real" if live_ws else "practice")
         kinds = ("paper",) if scope == "paper" else (("live",) if live_ws else ("sim",))
         real = {p["id"]: p for p in eng.positions.portfolios()
                 if p["kind"] in kinds}
@@ -249,13 +250,40 @@ class DeskService:
             # note with cashDelta 0 never renders); after the 09-01 projection
             # cleanup none remain — kept for the general case
             all_adj = (await session.execute(
-                select(Event).where(Event.type == "PortfolioAdjusted"))).scalars().all()
+                select(Event).where(Event.type == "PortfolioAdjusted").order_by(Event.id))).scalars().all()
             # the journal is append-only: a correction is retired by a LATER
             # event carrying `supersedes: <event id>`, never by editing it
             superseded = {int((a.payload or {}).get("supersedes") or 0) for a in all_adj}
-            adj_rows = [a for a in all_adj
-                        if a.portfolio_id in real and a.ts >= cutoff and a.id not in superseded
-                        and abs(float((a.payload or {}).get("cashDelta") or 0)) >= 0.01]
+            def adjustment_day(a):
+                data = a.payload or {}
+                if scope == "paper" and data.get("source") == "ibkr_statement":
+                    try:
+                        return dt.date.fromisoformat(data.get("effectiveDate")).isoformat()
+                    except (TypeError, ValueError):
+                        pass
+                return a.ts.astimezone(ET).date().isoformat()
+
+            # An imported distribution belongs to its statement day. Preserve the
+            # actual journal timestamp and keep historical income in all-time totals.
+            adj_rows = []
+            seen_income = set()
+            for a in all_adj:
+                data = a.payload or {}
+                if a.portfolio_id not in real or a.id in superseded or (scope != "paper" and a.ts < cutoff):
+                    continue
+                amount = float(data.get("cashDelta") or 0)
+                if not amount or (scope != "paper" and abs(amount) < 0.01):
+                    continue
+                if scope == "paper" and data.get("source") == "ibkr_statement":
+                    # Re-exports can have a different file digest. Derive the same
+                    # key for pre-key journal rows without rewriting history.
+                    income_key = statement_income_key(data)
+                    if income_key:
+                        key = (a.portfolio_id, str(income_key))
+                        if key in seen_income:
+                            continue
+                        seen_income.add(key)
+                adj_rows.append(a)
             # the book's BASELINE: a sim book can be reset to a flat starting
             # cash (the Practice book was, 2026-08-25) — trades before the last
             # flat point were wiped with the reset and must not count, or
@@ -314,8 +342,11 @@ class DeskService:
             # within 10 minutes AFTER the decision, IN THE SAME BOOK, is that
             # decision's order; a candidate in another book is never borrowed
             import re as _re
-            for e, *_ in rows:
+            for e, _, source, _ in rows:
                 if e.side != "SELL":
+                    continue
+                if scope == "paper" and source == "statement":
+                    reasons[e.order_id] = "Paper statement · broker sale, originating order unverified"
                     continue
                 sym = e.symbol.upper()
                 und = (_re.match(r"^[A-Z]{1,6}", sym) or [sym])[0] if len(sym) > 10 else sym
@@ -374,8 +405,9 @@ class DeskService:
                     "proceeds": round(px * take * mult, 2),
                     "gross": round(gross, 2),
                     "feeIn": round(fee_in, 2), "feeOut": round(fee_out, 2),
-                    "fees": round(fees, 2),
-                    "gain": round(gain, 2),
+                    # Paper fees have fractional cents. Round only after summation.
+                    "fees": fees if scope == "paper" else round(fees, 2),
+                    "gain": gain if scope == "paper" else round(gain, 2),
                     "short": lot["sgn"] < 0,
                     "label": lot["label"],
                     "inOrderId": lot["order_id"], "outOrderId": e.order_id,
@@ -417,8 +449,9 @@ class DeskService:
                 })
 
         adjustments = [{
-            "day": a.ts.astimezone(ET).strftime("%Y-%m-%d"), "at": a.ts.isoformat(),
-            "amount": round(float((a.payload or {}).get("cashDelta") or 0), 2),
+            "day": adjustment_day(a), "at": a.ts.isoformat(),
+            "amount": (float(a.payload["cashDelta"]) if scope == "paper"
+                       else round(float(a.payload["cashDelta"]), 2)),
             "reason": str((a.payload or {}).get("reason") or "book correction")[:200],
             "_pid": a.portfolio_id,
         } for a in adj_rows]
@@ -452,10 +485,17 @@ class DeskService:
             if r != 1.0:
                 for k in _MONEY:
                     if row.get(k) is not None:
-                        row[k] = round(float(row[k]) * r, 2)
+                        value = float(row[k]) * r
+                        row[k] = value if scope == "paper" and k in ("fees", "gain", "amount") else round(value, 2)
 
-        window_trips = [t for t in trips
-                        if dt.datetime.fromisoformat(t["outAt"]) >= cutoff]
+        banked_adjustments = sum(a["amount"] for a in adjustments)
+        if scope == "paper":
+            first_day = cutoff.astimezone(ET).date().isoformat()
+            adjustments = [a for a in adjustments if a["day"] >= first_day]
+
+            window_trips = [t for t in trips if t["day"] >= first_day]
+        else:
+            window_trips = [t for t in trips if dt.datetime.fromisoformat(t["outAt"]) >= cutoff]
         # today's row always exists — a quiet day shows 0.00, not yesterday's
         # number at the top (2026-09-03: "today" read Wednesday's −812)
         today_key = dt.datetime.now(dt.timezone.utc).astimezone(ET).strftime("%Y-%m-%d")
@@ -492,15 +532,14 @@ class DeskService:
         starting = round(sum(float(p.get("startingCash") or 0) * rate(pid) for pid, p in real.items()), 2)
         # since the baseline: EVERY trip + adjustment (the window only scopes the
         # day list) — so start + banked + riding == total, by construction
-        banked_all = round(sum(t["gain"] for t in trips)
-                           + sum(a["amount"] for a in adjustments), 2)
+        banked_all = round(sum(t["gain"] for t in trips) + banked_adjustments, 2)
         riding = round(sum(x["unrealized"] or 0 for x in open_positions), 2)
         baseline = min(baseline_ms.values()) if baseline_ms else None
         # a REAL account holds money that predates the app (deposits, other
         # brokers' trades): the start+banked+riding identity is a practice-book
         # concept. Live shows what Zargar itself did — banked and riding — and
         # the brokerage total, with no "unexplained" (it is explained: not ours)
-        practice = not live_ws
+        practice = not live_ws and scope != "paper"
         return {
             "asOf": dt.datetime.now(dt.timezone.utc).isoformat(),
             "windowDays": days,

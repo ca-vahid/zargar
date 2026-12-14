@@ -516,6 +516,7 @@ async def test_escalate_reaches_toast_push_and_telegram_once():
 
     async def tg_send(text, *a):
         tgs.append(text)
+        return True
     eng = NS(bus=NS(publish=lambda topic, msg: published.append((topic, msg))),
              push=NS(send=push_send), telegram=NS(send=tg_send))
     out = await escalate(eng, "Tips intake DOWN", "no frames <5 min>", tag="tip-intake-stall")

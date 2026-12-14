@@ -371,3 +371,59 @@ information.
 `/trader-scanner`, `/trader-entry`, `/trader-exit`, `/trader-timemachine`). Not adopted (2026-12-06): the paid-data
 `claude-trading-skills` (FMP), TradingAgents (multi-agent debate - cost) and Kronos (candle forecasts - no proven edge);
 revisit only after the 12-21 review shows the checks earn their place.
+
+### 9.12 Paper reconciliation and limit scheduling · 2026-12-12
+
+The original scheduler registered the ordinary morning window only. The afternoon limit policy could
+be exercised directly in tests but had no scheduled calls. Register additional limit-only jobs through
+the configured limit end. Use the last eligible interval before a short session closes. Serialize
+catch-up jobs and ignore superseded slots. A previously checked limit that expired while the engine
+was unavailable keeps the reason from its last attempt. Historical entries are unchanged.
+
+On the paper account a release, a missing or mismatched position, or an incomplete close requires
+reconciliation. Keep the original entry and history, block new paper entries, and keep the simulated
+comparison running separately. The lanes response adds unresolved counts and details. Open and total
+paper results become null if an unresolved lot or missing mark makes the total incomplete. The daily
+report carries the count. GET /api/scout/agent returns paper separately from the simulated scorecard.
+The closed number still uses estimated fees. Match executions and commissions against the broker
+statement before reconciling externally managed positions. No automatic release, replay or resubmission.
+
+The schedule and reconciliation tests use synthetic plans and no broker credentials. This change
+does not enable real-money Scout trading, change a portfolio binding or modify the Trade Check rule.
+
+### 9.13 Tracking broker outcomes and bounded permissions · 2026-12-12
+
+Broker results group by the originating lane. Match unique entry and exit order IDs, portfolio, ticker,
+account and quantities before counting a round trip. The closed result deducts recorded commissions
+exactly once and excludes open marks. Drawdown measures the decline from the cumulative closed-trade
+peak in dollars. It excludes open risk. A missing fill or commission withholds the total. Keep the older
+estimated-fee series separately labelled. A paper order with an unknown outcome stays reserved.
+The daily paper check at 09:45 ET flags a blocked connection or an unresolved holding.
+
+New model limit ideas may be considered for one user-authorized standing order. The Scout research
+runner still cannot submit to a real account. The standing service owns a separate path, disabled
+unless the signed-in owner explicitly confirms one share from a selected model on a designated USD
+account before 10:00 ET, with a maximum price and maximum planned risk. The run must start after
+authorization. A matching proposal consumes the grant. A first-target and stop percentage are computed
+from the approved limit and are applied to the actual fill. This is a different exit policy from the
+research book. Price gaps and commissions can exceed the planned loss. The entry permission ends at
+15:30 ET or 15 minutes before an earlier close, whichever comes first. Submitted orders can still fill.
+No scorecard, push notification, existing paper order, workspace switch or price alert grants live authority.
+
+Operational prerequisites are separate identity-pinned gateway sessions, a reconciled paper ledger,
+fresh broker state, known settled cash, a daily loss limit, non-simulated quotes, standing-order permission
+and real routing. Revocation is available from the web and Android. It never closes a holding or sends
+a cancellation. Continue to review any pending orders and actual protection in the broker account.
+
+### 9.14 What to check after a session · 2026-12-12
+
+Start in Scout → Agent. Check the time of the last account sync, then compare broker quantities and
+observed stops with the recorded lots. A cancelled local order can still be working at the venue.
+Do not replace an order from a missing local reference. A zero holding also needs an exit or adjustment
+on the statement. Do not price it using a stop or claim the holding was sold without evidence.
+
+Read broker fills and fees separately from model comparisons. Closed results use matched executions.
+Drawdown measures the largest decline in the closed-trade series, in dollars. Source counts refer to
+plans, not orders. An unverified lot withholds the estimated total but does not erase verified closed
+trades. The simulated scorecard filters both comparison groups by entry date against the configured
+sample start. Journal → Retired techniques shows stored records without starting old jobs.

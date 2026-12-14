@@ -92,7 +92,7 @@ html { -webkit-text-size-adjust: 100%; }
   .topbar-phone-ws { flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; }
   .topbar-phone-ws .mode-dot { flex: 0 0 auto; }
   /* phones show the routing switch as its dot: the label never fits beside HALT */
-  .topbar--phone .routing-chip { flex: 0 0 auto; padding: 0 8px; min-height: 40px; font-size: 0; gap: 0; }
+  .topbar--phone .routing-chip { flex: 0 0 40px; justify-content: center; padding: 0 8px; min-height: 40px; font-size: 0; gap: 0; }
   .topbar--phone .routing-chip .mode-dot { width: 10px; height: 10px; }
   .topbar .halt-btn, .topbar-search-btn, .topbar-attn { flex: 0 0 auto; }
   .topbar-phone-ws {
@@ -596,7 +596,7 @@ button.bl-card:active { background: var(--surface-2); }
 /* narrow phones: the brand text goes, the logo stays (still the home button) — HALT
    and the workspace chip must fit on the one row alongside the version chip */
 @media (max-width: 480px) {
-  .topbar--phone .brand { font-size: 0; gap: 0; min-width: 26px; }
+  .topbar--phone .brand { font-size: 0; gap: 0; min-width: 40px; }
   .topbar--phone .brand-logo { width: 26px; height: 26px; }
   .topbar--phone { gap: 4px; padding: 0 8px; }
   .topbar-phone-ws { padding: 0 8px; font-size: 11px; }
@@ -912,4 +912,46 @@ button.bl-card:active { background: var(--surface-2); }
   .dossier-pick { min-height: 36px; }
   .dossier-facts { grid-template-columns: 1fr; }
   .dossier-cites a { line-height: 22px; padding: 0 8px; }
+}
+
+
+@media (max-width: 900px), (max-height: 500px) {
+  .scout-paper-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .scout-lot { grid-template-columns: minmax(0, 1fr); }
+  .scout-paper .panel-head, .scout-paper-line { gap: 8px; }
+  .scout-paper summary, .delivery-strip summary { min-height: 44px; padding: 10px 0; }
+  .scout-source-summary { gap: 8px 16px; }
+  .scout-page .tips-head .tabs { flex-wrap: nowrap; overflow-x: auto; max-width: 100%; }
+  .scout-page .tips-head .tabs button { flex: 0 0 auto; }
+}
+
+@media (pointer: coarse), (hover: none), (max-width: 1023px) {
+  .tips-page .armed-filter { min-height: 44px; font-size: 16px; }
+  .seg.sm button { min-width: 44px; }
+  .led-scope { flex-wrap: wrap; max-width: 100%; }
+  .review-only { font-size: 12px; }
+}
+
+@media (pointer: coarse), (hover: none), (max-width: 1023px) {
+  .tips-page .tc-form > input[type="text"],
+  .tips-page .kb-compose textarea,
+  .tips-page .kb-compose .an-note-scope-in,
+  .tips-page .disc-controls input,
+  .tips-page .mir-src,
+  .tips-page .mir-search { min-width: 0; min-height: 44px; font-size: 16px; }
+  .tips-page .an-exp input.tip-sel,
+  .tips-page .kb-hist input.tip-sel,
+  .tips-page .disc-controls input[type="checkbox"] {
+    flex: 0 0 40px; width: 40px; height: 40px; padding: 0; margin: 0; accent-color: var(--accent);
+  }
+  .tips-page .disc-controls { flex-wrap: wrap; gap: 8px; }
+  .tips-page .disc-controls label { display: inline-flex; gap: 6px; align-items: center; }
+  .tips-page .kb-compose .an-note-scope-in { width: 100%; }
+  .tips-page .kb-hist { white-space: normal; }
+}
+@media (max-width: 640px), (max-height: 500px) {
+  .tips-page .kb-compose { grid-template-columns: minmax(0, 1fr) auto; }
+  .tips-page .kb-compose textarea { grid-row: 2; grid-column: 1 / -1; width: 100%; }
+  .tips-page .kb-compose button { grid-row: 1; grid-column: 2; }
+  .tips-page .disc-controls .disc-search { flex: 1 1 220px; }
 }

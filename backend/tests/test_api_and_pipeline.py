@@ -642,9 +642,15 @@ async def test_aged_limit_improves_to_live_ask_on_approval(app_client, monkeypat
     client, eng = app_client
     occ = "AAPL270115C00240000"
     q = Quote(symbol=occ, bid=11.7, ask=11.9, last=11.8, bid_size=500, ask_size=500)
-    real_get = eng.quotes.get
-    monkeypatch.setattr(eng.quotes, "get",
-                        lambda s: q if s == occ else real_get(s))
+    # The gate reads freshness from the cache, separately from get(). Feed it
+    # the same deterministic quote as the approval, including during tracking.
+    eng.quotes.on_quote(q)
+
+    async def quote_for_contract(contract, *, refresh=False):
+        assert contract.symbol == occ
+        return {"bid": q.bid, "ask": q.ask, "last": q.last, "asOf": q.ts}
+
+    monkeypatch.setattr(eng.options, "_snapshot", quote_for_contract)
     for k, v in {"risk.max_option_premium_pct": 50.0, "risk.max_option_premium_notional": 10_000.0,
                  "risk.max_position_notional": 50_000.0, "risk.max_position_pct": 100.0,
                  "risk.max_gross_exposure_pct": 300.0}.items():

@@ -37,7 +37,7 @@ from ..models import (
     TechniqueSweep,
     TechniqueWalkforward,
 )
-from .analysis import WINDOW_FOR_TF, AnalysisRequest, compute_facts, facts_for_prompt, gather_bars
+from .analysis import WINDOW_FOR_TF, AnalysisRequest, compute_facts, gather_bars
 from .arming import PlanArmer
 from .backtest import run_backtest
 from . import history as history_mod
@@ -60,7 +60,7 @@ from .outcome import (
 from .plans import build_session_plan, plan_summary_text
 from .provenance import snapshot as provenance_snapshot
 from .provenance import sweep_version, technique_source_version
-from .render import render_chart, render_chart_async
+from .render import render_chart_async
 from .review import diff_runs, review_dict, validate_review
 from .rulebook import (
     DEFAULT_THRESHOLDS,
@@ -71,7 +71,6 @@ from .rulebook import (
     Thresholds,
     next_session_date,
     session_bounds,
-    session_date,
     session_window,
     thresholds_from_settings,
 )
@@ -2658,4 +2657,5 @@ async def attach_technique_layer(engine) -> None:
     from .ingest import MethodIngestService
     svc.ingest = MethodIngestService(engine, svc)   # EM method ingestion (INGESTION-PLAN.md)
     engine.chat = chat
-    svc.start()
+    if "enhanced_market" not in getattr(engine, "retired", ()):
+        svc.start()

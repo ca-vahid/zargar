@@ -3086,3 +3086,171 @@ the user has to do something) - a push with neither is judged on its tag and lev
   delay, resize or reprice any order or proposal until the user decides otherwise after the preregistered 2026-12-21
   review (docs/techniques/scout/PLAN.md 9.11). The standing-order check runs in a background task: a failure is logged,
   never raised into the arm path. Knobs: `execution.standing_orders.trade_check`, `_days`, `_default_stop_pct`.
+
+### 2026-12-12 · IBKR account synchronization and Scout paper reporting
+
+An order routing check cannot protect the separate cash and position sync. Discard responses from
+superseded gateway requests and summaries mixing accounts. Before updating the configured portfolio,
+check that its kind agrees with the gateway and summary, and recheck the binding after the cash-lag
+query. Leave existing positions and cash intact on a mismatch. This protects the single connection.
+Concurrent broker sessions still require separate, explicitly bound adapters.
+
+Releasing a managed position proves no sale. Scout reserves the exposure and withholds paper totals
+while an entered paper row lacks matching management or full priced exit evidence. See Scout PLAN 9.12.
+Regression coverage in test_ibkr_adapter.py, test_ibkr_fx_sync.py and test_scout_recovery.py.
+
+### 2026-12-12 · Missing broker order on cancellation
+
+Gateway reconciliation matched outstanding GTC stops by the original order references even though
+the local executor had failed to find them. Only sim and shadow orders may use the restart fallback
+to turn an executor miss into a cancellation. On a broker book keep the last recorded status and
+quantity, journal OrderCancelUnconfirmed and surface cancelWarning while the order remains open.
+Wait for a venue report. Do not infer a sale, free the reserved quantity or replace a stop on that
+evidence alone. This change does not rewrite historical cancellations.
+Tests cover an accepted paper stop, a partially filled broker stop, delayed confirmations and the
+existing lost-simulator-order case (test_broker_cancel_evidence.py and test_restart_entry_recovery.py).
+
+### 2026-12-12 · Separate paper and live connections
+
+The standard engine entrypoint starts the Scout and Tips profile. It retains shared price history,
+exit management and read APIs. Team2, EM, Flow and Options Cartel do not start entry jobs. Do not
+activate the profile over a legacy strategy with open runner-owned trades. Review each pending order
+and confirm the owners of any ongoing exits first. Never delete history or liquidate during retirement.
+Library callers constructing a custom engine must explicitly supply scout_tips_only=True for this profile.
+
+With the second broker port unset the original single connection remains available. In paired operation
+pin one account and portfolio per kind. Validate the configured identity again after contract qualification.
+Reject cross-account callbacks and prevent fallback between connections. Keep synchronization, last known
+settled funds, delayed cash debits and availability per portfolio. A stale or unverified snapshot blocks
+new entries. Keep the separate path for reducing exposure. Test disconnects with fake connections only.
+
+Practice includes broker paper and simulation. Live contains real accounts. Keep account totals separate
+and accept the previous explicit paper ledger request during the client rollout. The display selector
+has no server-side effect. The trading.paper_mode values are on, off and follow. Follow inherits
+trading.mode with the legacy adapter and leaves paper entries off with paired adapters until explicitly
+enabled. Both the single-order and spread gates recheck entry permission at submission.
+
+The shared standing order service accepts a bounded, separately confirmed Scout permission. The owner
+chooses one model, a single price cap and a planned risk cap before the next run. Restart, expiry and
+revocation prevent future submissions under that grant. A previously submitted order needs independent
+broker reconciliation. Audit with test_scout_authority.py, test_gateway_pair.py and test_scout_recovery.py.
+
+### 2026-12-12 · Broker evidence and safe release · 0.9.77
+
+* A reported working stop with a matching local reference can expose a local cancellation discrepancy.
+  A missing stop in the connected session's cache proves nothing about another session or a fill.
+  Show only observations from the current paper portfolio binding. Mark a stale, unavailable or
+  disconnected snapshot as unknown. Never use the paper observation to adjust a live position.
+* A broker position with an outstanding protective stop cannot be released on a failed connection or
+  pending cancel. Keep ownership until a terminal report. The simulator's lost-order fallback belongs
+  exclusively to simulated and shadow books. On restore do not re-seat exposure-increasing simulator
+  entries from retired techniques. Continue to monitor working protective reductions.
+* Bind the optional second gateway before catch-up and retain its startup task through shutdown.
+  Do not use simulated prices for entries on either paired account. Paper cash currency and conversion
+  use ibkr.paper_cash_currency and ibkr.paper_convert_currencies, independent of the primary account.
+* Scout's time-boxed standing authority is checked against its approved symbol, quantity, window,
+  trigger, price bound and exit geometry. No manual confirmation string is generated on its behalf.
+  Entry permission never follows a browser's selected view. Review the permission, gateway and stop
+  test fixtures before changing this boundary.
+
+### 2026-12-12 · Paper statement corrections
+
+Only record an external paper execution after account, book, quantity, fee, and lot reconciliation.
+A terminal historical order row with source `statement` is a local link to broker evidence. It carries
+no submission, broker order ID or inferred stop attribution. Preserve conflicting order records.
+Record the statement digest and correction in the journal. Use the statement's ending settled cash
+for the matching currency once, never add proceeds to a balance that already includes them.
+Paper distributions use PortfolioAdjusted with source `ibkr_statement` and a separate effectiveDate.
+Retain the posting time for audit. Sum paper gains at execution precision before rounding.
+The standard launcher leaves the separate EM ingestion process off when the engine restarts.
+
+### 2026-12-12 · Single-account IBKR group summaries · 0.9.78
+
+Never attribute an All cash balance to a portfolio. If the summary includes All, require exactly
+one managed account and its matching named summary. Use only that account's own non-model
+cash rows on the same connection, covering every reported currency except BASE. Reject duplicate,
+missing, nonfinite, mismatched, or multi-account results. Keep the position and identity checks.
+
+At boot, historical option positions past their Eastern expiration date do not generate chain requests.
+Keep same-day options, active holdings and explicit watchlists. Settlement and order recovery are independent.
+
+### 2026-12-13 · Scout-only paper entries and carried positions
+
+The scout value of trading.paper_mode allows only Scout on its pinned, paired paper portfolio.
+The live switch and risk checks remain independent. Keep existing exits available. A released lot
+can count as a broker-held open position for paper entry checks only after an explicit review,
+a matching accepted local protective order and a fresh matching broker snapshot. The account,
+original reference, candidate, stop, quantity and security must agree. Keep the release in place
+and do not replace its stop or resume automatic exits. Missing or contradictory evidence blocks
+entries. A released position is never a free slot, nor does verification authorize live orders.
+Only a fully matched execution with known fees and a subsequent flat paper snapshot can close
+the released lot automatically. The projection must never apply an execution or cash movement twice.
+
+### 2026-12-13 · Independent review of 0.9.79 · 0.9.80
+
+* Keep fill, order, evidence, cash, position and related audit rows in one database transaction.
+  Calculate on copies. Serialize projection writers per book, commit once and only then update
+  the in-memory risk view and publish. Skip a repeated execution ID before shadow clamping.
+  A failed receiver must release the adapter's in-flight reservation for replay.
+* Refuse ambiguous account cash. Reject duplicate normalized currency rows, nonfinite balances,
+  invalid settled amounts and unusable conversion rates before updating a book. A pinned login
+  mismatch journals and escalates once per episode without including account identifiers.
+  Scout asks the engine for current stop evidence and execution ownership. Only the engine
+  reaches the paired adapter and checks the pinned account.
+* A cancellation warning is not venue acknowledgment. Retain the original working order and
+  retry an uncertain Scout cancellation with a cooldown. Never submit a replacement on uncertainty.
+* The paper ledger recognizes statement income by broker income key, with statement digest,
+  symbol, posting day and amount as a fallback. Supersession precedes deduplication. Convert
+  paper amounts before rounding. Use the Eastern calendar day for both sides of the paper window.
+* Discord transport health and delivery lag are independent. A recent watched delivery more
+  than 900 seconds late surfaces as delayed until recovery or the recent window expires.
+  Retain the day warning separately. A current stall has precedence.
+* Only a complete pre-restart inventory, confirmed restoration, matching current health build,
+  clean fresh launch identity and matching artifact evidence can produce a verified handoff.
+  Inventory reads are unbounded inside the restart service. Refuse legacy inventories at the
+  old 500-order limit. Never bypass a failure with a forced restart for routine deployment.
+
+The incident replay fixture stays local. Use synthetic values for tests. The read-only SQL audit takes parameters from the operator. No application writes are performed by that audit.
+
+### 2026-12-13 · Independent 0.9.80 retest · 0.9.81
+
+* Reject an invalid Gateway snapshot before making the balance spendable. Discard the admission
+  snapshot before any notification. Record IbkrSyncSkipped with reason, gateway and portfolioId.
+  Escalate per session role until delivery succeeds, rearm only on a successful sync. A refused
+  identity whose callback raises may notify again on the next attempt. No account IDs in alerts.
+* SnapTrade advances cumulative quantity and average only after the fill receiver acknowledges.
+  Retry the original pending execution before the next poll, including during broker backoff.
+  Preserve the stored average on resume. A failed cancellation notification must stay tracked.
+* A simulated match holds its original execution ID, trigger and price until delivery succeeds.
+  Resolve the winning fill before its OCA cancellation. Option settlement holds the book lock,
+  rechecks the lot and commits its order, execution, projections and expiry event in one transaction.
+  After commit, update the risk mirror first and isolate notification failures. Delivery to the
+  in-process bus is best effort, not a persistent outbox. Pending in-memory reports do not survive
+  process loss. Always compare venue and stored execution history after an interrupted process.
+* Statement export hashes establish provenance. Prefer a broker transaction key. Otherwise
+  identify a distribution within its portfolio by effective day, symbol, currency and amount,
+  including for historical rows without incomeKey. Identical legitimate payments require explicit,
+  distinct transaction keys. This projection rule does not mutate historical journal rows.
+* A watched channel's latest late receipt retains delayed status until superseded or outside
+  the 24-hour observation window. A current stall has precedence.
+* With a valid handoff, an explicit emergency cold start without a baseline requires no HTTP
+  response, no matching engine process and no listener. It cannot produce a verified receipt.
+  Keep the failed handoff pending for review. No change to the normal approved restart path.
+
+### 2026-12-13 · Scout Lab and refused Gateway notifications · 0.9.82 candidate
+
+* Scout's Lab reads one database snapshot. It can compare decision evidence and outcomes but
+  cannot synchronize a portfolio, request a provider call or start a model run. A research
+  assessment confers no account rights. Its assessment receipt is recorded only after the
+  original proposals have been processed. See [Research Lab](techniques/scout/LAB.md).
+* Invalidate the affected Gateway snapshot and journal the refusal on the first failure.
+  For a transient summary timeout, unavailable summary, disconnect or mid-summary session
+  change, page on the third consecutive refusal for that side. Malformed data, identity
+  issues and other refusals remain immediately eligible for a page. Successful sync clears
+  that side's count and delivery latch. The counters are process-local.
+* A configured remote channel requires acceptance by push or Telegram. A bus toast alone
+  counts only when neither is configured. Telegram success requires both a successful HTTP
+  response and a positive API acknowledgement. The two IBKR sync tags use the per-Gateway
+  latch in place of the generic pre-send repeat timer. A failed delivery is retryable on a
+  later refused sync. Provider acceptance cannot establish that a person saw a notification.
+  Regressions are in test_review081.py and test_tips_w1_gateway.py.

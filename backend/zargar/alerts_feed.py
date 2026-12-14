@@ -31,6 +31,7 @@ ALERT_EVENT_TYPES: tuple[str, ...] = (
     ev.BOOK_HALT_ENGAGED,           # one book's daily-loss halt
     ev.BOOK_PAUSED,                 # one book explicitly paused
     ev.TECHNIQUE_LOSS_HALT,         # one technique paused on one book for the day
+    "ScoutPaperBlocked", "ScoutIdeaAlert", ev.ORDER_CANCEL_UNCONFIRMED,
     ev.ORDER_REJECTED,              # an order refused by the risk gate or the venue (research books excluded)
 )
 
@@ -72,7 +73,13 @@ def alert_item(event_id: Any, ts: dt.datetime | None, type_: str, payload: dict 
     level, title, body, url = "error", type_, "", None
     book = p.get("name") or p.get("portfolioId") or "a book"
 
-    if type_ == ev.TECHNIQUE_PLAN_ERROR:
+    if type_ == "ScoutPaperBlocked":
+        level, title, body, url = "warning", "Scout paper needs review", p.get("reason"), "/techniques/scout/agent"
+    elif type_ == "ScoutIdeaAlert":
+        level, title, body, url = "info", f"Scout idea · {symbol}", p.get("text"), "/techniques/scout/agent"
+    elif type_ == ev.ORDER_CANCEL_UNCONFIRMED:
+        level, title, body, url = "warning", f"Check broker order · {symbol}", p.get("reason"), "/portfolios"
+    elif type_ == ev.TECHNIQUE_PLAN_ERROR:
         level = _level(p.get("level"))
         title = f"{symbol or 'Plan'}: armed plan alert"
         body = p.get("error")

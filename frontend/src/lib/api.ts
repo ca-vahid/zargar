@@ -151,6 +151,9 @@ export const api = {
   dismissSignals: (ids: string[]) =>
     request<{ dismissed: number }>("POST", "/api/signals/dismiss", { ids }),
   // --- scout (research only) ---
+  tipDelivery: () => request<import("../types").TipDelivery>("GET", "/api/tip/intake/liveness"),
+  scoutLab: (days: number, day?: string) =>
+    request<import("./scoutLab").ScoutLab>("GET", `/api/scout/lab?days=${days}${day ? `&day=${encodeURIComponent(day)}` : ""}`),
   scoutCandidates: (days = 14) =>
     request<import("../types").ScoutCandidate[]>("GET", `/api/scout/candidates?days=${days}`),
   scoutLanes: () => request<import("../types").ScoutLane[]>("GET", "/api/scout/lanes"),
@@ -184,7 +187,7 @@ export const api = {
   refreshBrokerages: () =>
     request<import("../types").Brokerages>("POST", "/api/brokerages/refresh"),
   // --- sign-in ---
-  authConfig: () => request<{ required: boolean; googleClientId: string | null; sessionDays: number;
+  authConfig: () => request<{ readOnlyPreview?: boolean; required: boolean; googleClientId: string | null; sessionDays: number;
     providers: { id: string; label: string; enabled: boolean; note?: string | null }[] }>("GET", "/api/auth/config"),
   authMe: () => request<{ required: boolean; user: import("../store").AuthUser | null }>("GET", "/api/auth/me"),
   authGoogle: (credential: string) =>

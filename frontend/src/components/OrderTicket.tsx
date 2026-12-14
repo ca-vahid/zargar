@@ -66,7 +66,7 @@ export function OrderTicket({
   const [riskFails, setRiskFails] = useState<{ name: string; detail: string }[]>([]);
 
   const realPortfolios = useMemo(
-    () => portfolios.filter((p) => p.kind === "live" || p.kind === "paper"), [portfolios]);
+    () => portfolios.filter((p) => p.kind === "live"), [portfolios]);
   const practicePortfolios = useMemo(
     () => portfolios.filter((p) => p.kind === "sim"), [portfolios]);
 
@@ -93,7 +93,12 @@ export function OrderTicket({
     return practicePortfolios.find((p) => p.id === defaultPid)?.id;
   }, [mode, realPortfolios, practicePortfolios, defaultPid, brokerages]);
 
-  const pid = portfolioId || modeDefault || "";
+  useEffect(() => { setConfirming(null); }, [mode]);
+  const selection = portfolios.find((p) => p.id === portfolioId);
+  // Never redirect an explicit selection to a different account when changing views.
+  const pid = portfolioId
+    ? (selection?.kind === (mode === "live" ? "live" : "sim") ? selection.id : "")
+    : (modeDefault || "");
   const portfolio = portfolios.find((p) => p.id === pid);
   const needsLimit = orderType === "LMT" || orderType === "STP_LMT";
   const needsStop = orderType === "STP" || orderType === "STP_LMT";
@@ -319,7 +324,7 @@ export function OrderTicket({
         )}
       </div>
 
-      {confirming && portfolio && (
+      {confirming && portfolio && confirming.portfolio_id === portfolio.id && (
         <ConfirmOrderDialog
           intent={confirming}
           portfolio={portfolio}
@@ -525,7 +530,7 @@ export function OrderTicket({
             ))}
           </div>
         )}
-        {phone && confirming && portfolio && (
+        {phone && confirming && portfolio && confirming.portfolio_id === portfolio.id && (
           <ConfirmOrderDialog
             intent={confirming}
             portfolio={portfolio}

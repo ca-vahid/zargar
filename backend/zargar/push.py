@@ -235,7 +235,9 @@ class PushService:
         `mobile.push_scope` decides from those whether it is worth a buzz (see push_verdict)."""
         scope = str(self.engine.settings.get("mobile.push_scope", "attention") or "attention")
         ok, why = push_verdict(scope, tag=tag, level=level, book_kind=self._book_kind(portfolio_id), action=action)
-        if ok and (tag or "") != "test":
+        # Gateway sync refusals are serialized and latched per book by Engine
+        # after acceptance. A pre-send throttle would hide retries and recurrences.
+        if ok and tag not in ("test", "ibkr-live-sync", "ibkr-paper-sync"):
             now = time.monotonic()
             key = (title, body[:400])
             last = self._recent.get(key)

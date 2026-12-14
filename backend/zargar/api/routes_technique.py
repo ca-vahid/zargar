@@ -30,10 +30,39 @@ def build_technique_routes(app, eng, auth, config) -> None:
     async def techniques_list():
         """The technique registry — what the nav lists (platform plan phase 0)."""
         from ..techniques import all_techniques
-        # 2026-10-05: a technique whose persisted `techniques.<id>.enabled` is off is RETIRED - the nav lists it
-        # last with a marker instead of hiding it (its pages and records stay reachable). No key = not retired.
-        return [{**t.to_dict(), "retired": eng.settings.get(f"techniques.{t.id}.enabled", True) is False}
+        # The active menu hides retired entries. The Journal still reads their records.
+        return [{**t.to_dict(), "retired": t.id in eng.retired or eng.settings.get(f"techniques.{t.id}.enabled", True) is False}
                 for t in all_techniques()]
+
+    @app.get("/api/techniques/archive", dependencies=[auth])
+    async def technique_archive(limit: int = 8):
+        """Read the historical tables directly. A retired runner never needs to be started."""
+        from sqlalchemy import func, select
+        from ..models import FlowRead, TechniqueArmed, TechniqueRun
+        from ..techniques import all_techniques
+
+        out = []
+        async with eng.sf() as session:
+            for desk in all_techniques():
+                if desk.id not in eng.retired:
+                    continue
+                if desk.id == "flow":
+                    source = select(FlowRead.id, FlowRead.created_at, FlowRead.symbol,
+                                    FlowRead.lean.label("outcome"))
+                else:
+                    source = select(TechniqueRun.id, TechniqueRun.created_at, TechniqueRun.symbol,
+                                    TechniqueRun.status.label("outcome")).where(TechniqueRun.technique == desk.id)
+                rows = source.subquery()
+                count = await session.scalar(select(func.count()).select_from(rows))
+                states = (await session.execute(select(TechniqueArmed.status, func.count())
+                          .where(TechniqueArmed.technique == desk.id).group_by(TechniqueArmed.status))).all()
+                recent = (await session.execute(select(rows).order_by(rows.c.created_at.desc(), rows.c.id)
+                                                .limit(min(50, max(1, limit))))).all()
+                out.append({"id": desk.id, "label": desk.label, "recordCount": count,
+                            "planCounts": {status: n for status, n in states},
+                            "recent": [{"id": r.id, "at": r.created_at.isoformat(), "symbol": r.symbol,
+                                        "outcome": r.outcome} for r in recent]})
+        return out
 
     def _tech(tid: str):
         from ..techniques import get_technique
@@ -610,14 +639,14 @@ def build_technique_routes(app, eng, auth, config) -> None:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/technique/armed/{run_id}/pause", dependencies=[auth])
-    async def technique_pause(run_id: str):
+    async def technique_pause_plan(run_id: str):
         try:
             return await _svc(eng).pause_plan(run_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="not armed")
 
     @app.post("/api/technique/armed/{run_id}/resume", dependencies=[auth])
-    async def technique_resume(run_id: str):
+    async def technique_resume_plan(run_id: str):
         try:
             return await _svc(eng).resume_plan(run_id)
         except KeyError:

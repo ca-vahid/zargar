@@ -9,7 +9,8 @@ import { DashboardPage } from "./pages/DashboardPage";
 import { TradePage } from "./pages/TradePage";
 import { InboxPage } from "./pages/InboxPage";
 import { PortfoliosPage } from "./pages/PortfoliosPage";
-import { JournalPage } from "./pages/JournalPage";
+import { JournalPage, TechniqueArchive } from "./pages/JournalPage";
+import { useTechniques } from "./lib/techniques";
 import { LedgerPage } from "./pages/LedgerPage";
 import { ArmedPage } from "./pages/ArmedPage";
 import { WatchlistsPage } from "./pages/WatchlistsPage";
@@ -31,14 +32,39 @@ import { TabBar } from "./components/TabBar";
 import { LoginPage } from "./pages/LoginPage";
 import { reconnectWS } from "./lib/ws";
 
+const otherDesks = { technique: TechniquePage, flow: FlowPage, team2: Team2Page, options_cartel: OptionsCartelPage };
+
+function OtherDesk({ page }: { page: keyof typeof otherDesks }) {
+  const info = useTechniques().find(t => t.page === page);
+  const setPage = useStore(s => s.setPage);
+  if (!info || info.retired) return (
+    <section aria-label="Archived technique">
+      <h2 className="page-title">{info?.label ?? "Technique"} · Archive</h2>
+      <div className="panel mb tech-archive">
+        <p>This link opens historical records. Check Portfolio for existing holdings and orders.</p>
+        <div style={{display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 16}}>
+          <button type="button" className="ghost-btn" onClick={() => setPage("scout")}>Open Scout</button>
+          <button type="button" className="ghost-btn" onClick={() => setPage("inbox")}>Open Tips</button>
+          <button type="button" className="ghost-btn" onClick={() => setPage("journal")}>Journal</button>
+        </div>
+        {info && <TechniqueArchive id={info.id} />}
+      </div>
+    </section>
+  );
+  const Desk = otherDesks[page];
+  return <Suspense fallback={<div className="state-note">loading…</div>}><Desk /></Suspense>;
+}
+
 export default function App() {
   const auth = useStore((s) => s.auth);
   const setAuth = useStore((s) => s.setAuth);
+  const [preview, setPreview] = useState(false);
   // who am I? (public endpoints) — decides between the login screen and the app
   useEffect(() => {
     (async () => {
       try {
         const cfg = await api.authConfig();
+        setPreview(cfg.readOnlyPreview === true);
         const me = await api.authMe();
         setAuth({ checked: true, required: cfg.required, user: me.user, googleClientId: cfg.googleClientId,
           providers: cfg.providers, sessionDays: cfg.sessionDays });
@@ -122,6 +148,9 @@ export default function App() {
       <Splash />
       <TopBar />
       <div className="banners">
+        {preview && <div className="review-only" role="status">
+          Read-only preview · Simulated prices · No broker connection
+        </div>}
         {halt.engaged && (
           <div className="halt-banner" role="alert">
             <span>KILL SWITCH ENGAGED — {halt.reason || "all order submission blocked"}</span>
@@ -158,10 +187,8 @@ export default function App() {
           {page === "ledger" && <LedgerPage />}
           {page === "journal" && <JournalPage />}
           {page === "settings" && <SettingsPage />}
-          {page === "technique" && <Suspense fallback={<div className="state-note">loading…</div>}><TechniquePage /></Suspense>}
-          {page === "flow" && <Suspense fallback={<div className="state-note">loading…</div>}><FlowPage /></Suspense>}
-          {page === "team2" && <Suspense fallback={<div className="state-note">loading…</div>}><Team2Page /></Suspense>}
-          {page === "options_cartel" && <Suspense fallback={<div className="state-note">loading…</div>}><OptionsCartelPage /></Suspense>}
+          {(page === "technique" || page === "flow" || page === "team2" || page === "options_cartel")
+            && <OtherDesk page={page} />}
           {page === "scout" && <Suspense fallback={<div className="state-note">loading…</div>}><ScoutPage /></Suspense>}
           {page === "armed" && <ArmedPage />}
           {page === "standing" && <StandingPage />}

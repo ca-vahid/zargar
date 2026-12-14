@@ -169,7 +169,7 @@ export function TopBar() {
           confirmLabel="Route real orders"
           body={
             <p style={{ margin: 0 }}>
-              Orders for live and paper accounts (SnapTrade / IBKR) will route to the broker. Every order still
+              Enables real orders. Paper follows this switch only in legacy mode. Every order still
               passes the risk gate. This does not change which workspace you see.
             </p>
           }
@@ -183,7 +183,7 @@ export function TopBar() {
           confirmLabel="Stop real orders"
           body={
             <p style={{ margin: 0 }}>
-              New orders for live and paper accounts are refused. Exits that only close a position still route.
+              New real orders are refused. Independent paper activity continues. Exits that only close a position still route.
               Practice keeps trading.
             </p>
           }
@@ -235,7 +235,7 @@ export function TopBar() {
         <button type="button" className="ver-chip" onClick={() => setChangelog(true)}
           aria-label={`Version ${APP_VERSION} — what's new`}>v{APP_VERSION}</button>
         <button type="button" className={`topbar-phone-ws ${mode === "live" ? "live" : ""}`}
-          aria-label={`Workspace: ${mode === "live" ? "LIVE — real accounts" : "Practice — simulator"} — switch in the More sheet`}
+          aria-label={`Workspace: ${mode === "live" ? "LIVE — real accounts" : "Practice — simulator and paper"} — switch in the More sheet`}
           onClick={() => setMoreOpen(true)}>
           <span className="mode-dot" />{mode === "live" ? "LIVE" : "PRACTICE"}
         </button>
@@ -252,8 +252,8 @@ export function TopBar() {
         </button>
         <button type="button" className={`routing-chip ${routing ? "on" : ""}`}
         onClick={() => (routing ? setConfirmRoutingOff(true) : setConfirmLive(true))}
-        title={routing ? "Real orders route to live/paper accounts — click to turn off"
-                       : "Real orders to live/paper accounts are blocked — click to turn on"}
+        title={routing ? "Real orders enabled — click to turn off"
+                       : "Real orders disabled — click to turn on"}
         aria-label={routing ? "Real-order routing on" : "Real-order routing off"}>
         <span className="mode-dot" />{routing ? "Real orders on" : "Real orders off"}
       </button>
@@ -314,7 +314,7 @@ export function TopBar() {
       {mode !== "live" && practice.length > 0 && (
         <button className="equity-chip" onClick={() => setPage("dashboard")}
           title="Practice equity (simulated fills) — click for the Dashboard">
-          <span className="equity-chip-lbl">Practice</span>
+          <span className="equity-chip-lbl">Simulator</span>
           <span className="equity-chip-num">
             {fmtCcy(practiceTotal, practice[0]?.baseCurrency ?? "USD")}
           </span>
@@ -370,7 +370,7 @@ export function TopBar() {
       <div className={`mode-indicator mode-indicator--${mode}`}
         title={mode === "live"
           ? "LIVE view — you see real accounts. Switching the view never stops or starts trading."
-          : "Practice view — you see the simulator. Switching the view never stops or starts trading."}>
+          : "Practice view — simulation and broker paper. Switching the view never stops or starts trading."}>
         <select className="mode-select" value={mode} onChange={(e) => changeMode(e.target.value)}
           aria-label="Workspace">
           {MODES.map((m) => (
@@ -380,8 +380,8 @@ export function TopBar() {
       </div>
       <button type="button" className={`routing-chip ${routing ? "on" : ""}`}
         onClick={() => (routing ? setConfirmRoutingOff(true) : setConfirmLive(true))}
-        title={routing ? "Real orders route to live/paper accounts — click to turn off"
-                       : "Real orders to live/paper accounts are blocked — click to turn on"}
+        title={routing ? "Real orders enabled — click to turn off"
+                       : "Real orders disabled — click to turn on"}
         aria-label={routing ? "Real-order routing on" : "Real-order routing off"}>
         <span className="mode-dot" />{routing ? "Real orders on" : "Real orders off"}
       </button>

@@ -103,11 +103,11 @@ export function AccountSelect({
   if (!scoped.length) return null;
   const list = (
     <>
-      {groups.real.length > 0 && <div className="acct-group">Live accounts</div>}
+      {groups.real.length > 0 && <div className="acct-group">{ws === "live" ? "Real accounts" : "Broker paper"}</div>}
       {groups.real.map((o) => (
         <button type="button" key={o.portfolio.id} role="option" disabled={isPending(o)}
           aria-selected={o.portfolio.id === value}
-          title={isPending(o) ? "IBKR (incl. its paper account) joins the Live workspace when the gateway connects" : undefined}
+          title={isPending(o) ? "The account connection is unavailable" : undefined}
           className={`acct-opt ${o.portfolio.id === value ? "active" : ""} ${isPending(o) ? "disabled" : ""}`}
           onClick={() => { if (!isPending(o)) { onChange(o.portfolio.id); setOpen(false); } }}>
           <OptionRow opt={o} />

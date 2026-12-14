@@ -320,6 +320,11 @@ DEFAULTS: dict[str, Any] = {
     "techniques.tip.measured_record_option_cost": 0.08,            # $ a share, both legs: slippage + fees
     "techniques.tip.measured_record_supply_since": "2026-10-13",   # the first session the analyst read the record: the take-vs-skip split from here on is the check that supplying it helps
     "techniques.tip.measured_record_timeout_seconds": 1200,
+    "ibkr.paper_portfolio_id": "",
+    "ibkr.paper_cash_currency": "USD",
+    "ibkr.paper_convert_currencies": False,
+    "trading.paper_mode": "follow",  # legacy follows master, explicitly on/off for independent paper
+    "techniques.scout.alerts_enabled": False,
     "ibkr.portfolio_id": "",                        # the app portfolio that mirrors the connected IBKR account (balance + positions sync)
     "ibkr.sync_seconds": 60,                        # IBKR account sync cadence
     "ibkr.cash_currency": "USD",                    # the cash balance the book may spend (US stocks need USD; a CAD balance is not converted)
@@ -1043,6 +1048,12 @@ class SettingsService:
             errs = self.books_validator(value)
             if errs:
                 raise KeyError("techniques.tip.books: " + "; ".join(errs))
+        if key == "trading.paper_mode" and value not in ("follow", "on", "off", "scout"):
+            raise KeyError("trading.paper_mode must be follow, scout, on or off")
+        if key in ("techniques.scout.alerts_enabled", "ibkr.paper_convert_currencies") and type(value) is not bool:
+            raise KeyError(f"{key} requires a boolean")
+        if key == "ibkr.paper_cash_currency" and value not in ("USD", "CAD"):
+            raise KeyError("The paper cash currency must be USD or CAD")
         if key == "trading.mode":
             value = MODE_ALIASES.get(value, value)
             if value not in ("practice", "live"):

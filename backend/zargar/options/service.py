@@ -565,27 +565,40 @@ class OptionsService:
         return {**result, "supported": True}
 
     async def _record_settlement(self, portfolio_id: str, symbol: str, side: str,
-                                 qty: float, price: float) -> None:
-        """A FILLED order + execution row for an expiry settlement, so the trade
-        ledger, the Ledger page and every executions-based audit see the exit.
-        No RiskGate (nothing is submitted to a venue — this is bookkeeping of an
-        exchange lifecycle event, like assignment); cash moved via apply_fill."""
-        import datetime as _dt
-
+                                 qty: float, price: float, record: dict) -> bool:
+        """Stage expiry and portfolio projections together, only for the observed open lot."""
         from ..domain import new_id
-        from ..models import Execution, Order
-        oid = new_id()
-        now = _dt.datetime.now(_dt.timezone.utc)
-        async with self.engine.sf() as session:
+        from ..models import Execution, Order, Position
+        from ..portfolio import publish_committed
+        from sqlalchemy import select
+
+        pk = self.engine.positions
+        expected = qty if side == "SELL" else -qty
+        async with pk.write_locks[portfolio_id], self.engine.sf() as session:
+            book = pk.portfolio(portfolio_id) or {}
+            if book.get("kind") not in ("sim", "shadow") or book.get("archived"):
+                return False
+            held = await session.scalar(select(Position).where(
+                Position.portfolio_id == portfolio_id, Position.symbol == symbol,
+                Position.sec_type == "OPT").with_for_update())
+            if held is None or held.qty != expected or pk.position_qty(portfolio_id, symbol, "OPT") != expected:
+                return False
+            oid = new_id()
             session.add(Order(id=oid, portfolio_id=portfolio_id, symbol=symbol,
                               sec_type="OPT", side=side, qty=qty, order_type="MKT",
                               tif="DAY", status="FILLED", filled_qty=qty,
                               avg_fill_price=price, source="settle"))
-            await session.flush()                     # the execution row's FK needs the order first
+            await session.flush()
             session.add(Execution(id=new_id(), order_id=oid, portfolio_id=portfolio_id,
                                   symbol=symbol, side=side, qty=qty, price=price,
-                                  commission=0.0, ts=now))
+                                  commission=0.0, ts=dt.datetime.now(dt.timezone.utc)))
+            change = await pk.stage_fill(session, portfolio_id, symbol, "OPT", side, qty, price, 0.0)
+            event = self.engine.journal.stage(session, ev.OPTION_EXPIRED, record, aggregate_type="position",
+                aggregate_id=f"{portfolio_id}:{symbol}", portfolio_id=portfolio_id)
             await session.commit()
+            pk.apply_committed_fill(change)
+            publish_committed(self.engine.journal.publish, event)
+            return True
 
     # ------------------------------------------------------------ expiry housekeeping
     async def _expiry_loop(self) -> None:
@@ -617,25 +630,12 @@ class OptionsService:
             spot = await self._spot(o.underlying) or 0.0
             intrinsic = max(0.0, spot - o.strike) if o.right == "C" else max(0.0, o.strike - spot)
             side = "SELL" if pos["qty"] > 0 else "BUY"
-            await pk.apply_fill(pos["portfolioId"], o.symbol, "OPT", side,
-                                abs(pos["qty"]), round(intrinsic, 4), 0.0)
-            # the settlement IS a trade and must live in the trade ledger
-            # (audit 2026-09-04: META 590C settled +$5,985 cash with no
-            # execution row — the cash identity broke and the round trip was
-            # invisible to the Ledger/scorecards). Recorded as a FILLED order
-            # with source "settle"; the cash already moved via apply_fill.
-            try:
-                await self._record_settlement(pos["portfolioId"], o.symbol, side,
-                                              abs(pos["qty"]), round(intrinsic, 4))
-            except Exception:
-                log.exception("settlement ledger row failed for %s", o.symbol)
             record = {"symbol": o.symbol, "display": o.display(), "qty": pos["qty"],
                       "expiry": o.expiry.isoformat(), "underlyingSpot": spot,
                       "intrinsic": round(intrinsic, 4), "kind": pf.get("kind")}
-            await self.engine.journal.append(
-                ev.OPTION_EXPIRED, record, aggregate_type="position",
-                aggregate_id=f"{pos['portfolioId']}:{o.symbol}", portfolio_id=pos["portfolioId"])
-            settled.append(record)
+            if await self._record_settlement(pos["portfolioId"], o.symbol, side,
+                                             abs(pos["qty"]), round(intrinsic, 4), record):
+                settled.append(record)
         return settled
 
     def expiring(self, within_days: int = 2) -> list[dict]:

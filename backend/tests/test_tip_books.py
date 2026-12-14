@@ -96,8 +96,15 @@ async def _second_book(eng, name="Tips Practice B", cash=10_000.0):
     return other.id
 
 
-async def test_one_tip_fans_out_one_proposal_per_book_with_its_own_budget(rig):
+async def test_one_tip_fans_out_one_proposal_per_book_with_its_own_budget(rig, monkeypatch):
+    from unittest.mock import AsyncMock
+    from zargar.brokers.sim import KNOWN_PRICES
+    # The simulator derives unknown ticker prices from Python's randomized hash.
+    # Above $485 both the $500 budget and the primary book's $970 cap fit one
+    # share, so the fan-out test needs a price that distinguishes the budgets.
+    monkeypatch.setitem(KNOWN_PRICES, "BKSA", 100.0)
     eng = rig
+    monkeypatch.setattr(eng.calendar, "get", AsyncMock(return_value={}))
     pa = next(p for p in eng.positions.portfolios() if p["kind"] == "sim")["id"]
     pb = await _second_book(eng)
     await eng.settings.set("techniques.tip.budget_per_tip", 2000.0, journal=False)

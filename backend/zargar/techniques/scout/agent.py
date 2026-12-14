@@ -34,6 +34,7 @@ from . import agent_plan as ap
 from . import agent_score as sc
 from . import agent_tools as at
 from . import analyst as an
+from . import lab_skills
 from .form4 import ET
 
 log = logging.getLogger("zargar.scout.agent")
@@ -197,7 +198,8 @@ class RunState:
         rid = f"T{self.n}"
         body = text[:max_chars] + ("\n[truncated]" if len(text) > max_chars else "")
         self.results[rid] = body
-        self.transcript.append({"id": rid, "tool": name, "args": args, "text": body})
+        self.transcript.append({"id": rid, "tool": name, "args": args, "text": body,
+                                "observedAt": utcnow().isoformat()})
         return f"[{rid}] {body}"
 
 
@@ -209,7 +211,7 @@ class AgentDesk:
         self.openai_client = None
         self.options_view_of = self._options_view
         self._reads: dict[str, dict[str, dict]] = {}
-        self._bars: dict[tuple[str, str], list] = {}
+        self._bars: dict[tuple[str, str, int], list] = {}
         self._running: set[str] = set()
         self.tasks: set = set()
 
@@ -245,7 +247,8 @@ class AgentDesk:
 
     # ------------------------------------------------------------------ data
     async def bars(self, ticker: str, day: str, days: int = 400) -> list:
-        key = (ticker.upper(), day)
+        # A previous 400-day chart cannot satisfy a 760-day Trade Check, or vice versa.
+        key = (ticker.upper(), day, days)
         if key not in self._bars:
             d = dt.date.fromisoformat(day)
             raw = await self.svc.daily_bars(ticker.upper(), d - dt.timedelta(days=days), d - dt.timedelta(days=1))
@@ -356,10 +359,11 @@ class AgentDesk:
         for c in cs:
             k = c["case"]
             r = c["r"]
+            spy_return = "n/a" if k.get("spyRet") is None else f"{k['spyRet'] * 100:+.1f}%"
             lines.append(f"- case {c['id'][:8]} {c['ticker']} {c['bookLabel']} entered {c['entryDate']} @ "
                          f"{c['entryPrice']}, exit {c['exitReason']}, result {'n/a' if r is None else f'{r:+.2f}R'}, "
                          f"best {k.get('mfeR', 'n/a')}R, worst {k.get('maeR', 'n/a')}R, SPY over the hold "
-                         f"{'n/a' if k.get('spyRet') is None else f'{k['spyRet'] * 100:+.1f}%'}; thesis: "
+                         f"{spy_return}; thesis: "
                          f"{(c['plan'].get('thesis') or '')[:200]}")
         ls = await self.active_lessons(day)
         lines.append(f"active lessons: {len(ls)}")
@@ -576,6 +580,12 @@ class AgentDesk:
                 reason = (st.submitted.get("no_trade_reason") or "no proposal passed the checks")[:1000]
         elif status == "ok":
             status, reason = "no_trade", "the run ended without submit_proposals"
+        # Audit after all original decisions. No Lab result is read by admission or fed to a model.
+        for proposal in proposals:
+            try:
+                proposal["lab"] = lab_skills.snapshot(day, lane, proposal, st.transcript, rows)
+            except Exception:
+                log.exception("Scout lab audit unavailable for %s %s", lane, day)
         async with self.engine.sf() as s:
             r = await s.get(ScoutAgentRun, rid)
             r.status, r.reason, r.transcript, r.proposals = status, reason, st.transcript, proposals
@@ -742,7 +752,7 @@ class AgentDesk:
                            earnings=earn, today=day, sessions_ahead=ahead, lim=lim)
             if chk.ok and len([x for x in out if x["check"]["ok"]]) >= lim.max_proposals:
                 chk.ok, chk.reasons = False, [f"more than {lim.max_proposals} proposals: kept the first {lim.max_proposals}"]
-            rec = {"ticker": chk.ticker, "proposal": p, "check": chk.to_dict()}
+            rec = {"ticker": chk.ticker, "proposal": p, "check": chk.to_dict(), "cutoff": utcnow().isoformat()}
             if chk.ok and chk.plan:
                 rec["tradeCheck"] = await self._proposal_check(chk.ticker, chk.plan, day)
             if chk.ok:
@@ -758,6 +768,23 @@ class AgentDesk:
                 "reasons": chk.reasons, "notes": chk.notes, "plan": chk.plan, "evidence": chk.evidence,
                 "droppedEvidence": chk.dropped_evidence, "candidateId": rec.get("candidateId"),
                 "twin": rec.get("twin"), "tradeCheck": rec.get("tradeCheck")}, aggregate_type="scout", aggregate_id=run_id)
+            if chk.ok and rec.get("candidateId") and self.engine.scout_permission.current:
+                try:
+                    await self.engine.scout_permission.offer(rec["candidateId"], lane, chk.ticker, chk.plan, now)
+                except Exception:
+                    log.exception("Scout standing permission could not be applied")
+            if (chk.ok and rec.get("candidateId") and self.svc.s("alerts_enabled", False) is True
+                    and day == dt.datetime.now(ET).date().isoformat() and self.engine.push is not None):
+                # A newly persisted proposal only. Never send an order or replay old proposals.
+                try:
+                    text = f"{lane.upper()} · {day} · See the plan and its current status"
+                    await self.engine.journal.append("ScoutIdeaAlert", {"symbol": chk.ticker, "text": text},
+                                                     aggregate_type="scout", aggregate_id=rec["candidateId"])
+                    await self.engine.push.send(f"Scout idea · {chk.ticker}", text,
+                                                url="/techniques/scout/agent", tag=f"scout-{rec['candidateId']}",
+                                                action=True)
+                except Exception:
+                    log.warning("Scout alert unavailable", exc_info=True)
         return out
 
     async def _proposal_check(self, t: str, plan: dict, day: str) -> dict | None:
@@ -1028,8 +1055,11 @@ class AgentDesk:
     async def scorecard(self, today: str | None = None) -> dict:
         from .desk import entry_dict
         today = today or dt.datetime.now(ET).date().isoformat()
+        start = str(self.s("sample_start", "2026-10-15"))
         async with self.engine.sf() as s:
-            rows = (await s.execute(select(ScoutEntry).where(ScoutEntry.book.in_(AGENT_BOOKS)))).scalars().all()
+            rows = (await s.execute(select(ScoutEntry).where(
+                ScoutEntry.book.in_(AGENT_BOOKS), ScoutEntry.entry_date >= start, ScoutEntry.entry_date <= today
+            ))).scalars().all()
         by: dict[str, list[dict]] = {b: [] for b in AGENT_BOOKS}
         for e in rows:
             if e.status == "closed":
@@ -1039,7 +1069,6 @@ class AgentDesk:
         lanes = {b: {**sc.lane_stats(v), "open": sum(1 for e in rows if e.book == b and e.status == "entered"),
                      "pending": sum(1 for e in rows if e.book == b and e.status in ("pending", "ordering"))}
                  for b, v in by.items()}
-        start = str(self.s("sample_start", "2026-10-15"))
         g = sc.gate(by["agent_claude"], by[RANDOM_BOOK], start=start, today=today)
         return {"lanes": lanes, "vsScreen": sc.clustered_diff(by["agent_claude"], by[SCREEN_BOOK]),
                 "gptVsRandom": sc.clustered_diff(by["agent_gpt"], by[RANDOM_BOOK]), "gate": g,

@@ -81,7 +81,7 @@ async def restart_state(engine) -> dict:
     orders = getattr(engine, "orders", None)
     if orders is not None:
         try:
-            for o in await orders.list_orders(open_only=True, limit=500):
+            for o in await orders.list_orders(open_only=True, limit=None):
                 key = f"{o.get('id')}:{o.get('symbol')}"
                 if str(o.get("status")) == "ACCEPTED":
                     resting_orders.append(key)
@@ -192,6 +192,7 @@ async def restart_state(engine) -> dict:
         "inflightOrders": sorted(inflight_orders),
         "restingOrders": sorted(resting_orders),
         "inventoryError": inventory_error,
+        "inventoryComplete": inventory_error is None and orders is not None and pm is not None,
         "managedOpen": managed_open,
         "managedPositions": sorted(managed_positions),
         "managedClosed": sorted(managed_closed),
@@ -211,6 +212,8 @@ def readiness_from_state(state: dict) -> dict:
     orders are write-ahead / venue-held and restore, so they are reported and restoration-checked,
     not blocking; anything with an order in the air or money mid-decision blocks."""
     reasons: list[str] = []
+    if state.get("inventoryComplete") is False and not state.get("inventoryError"):
+        reasons.append("Incomplete inventory. Cannot verify restart safety.")
     if state.get("inventoryError"):
         # R1: missing evidence is not a safe inventory
         reasons.append(f"order/position inventory unavailable ({state['inventoryError']}) — unknown is not safe")
@@ -259,6 +262,9 @@ def compare_states(before: dict, after: dict) -> dict:
     count when only counts are known, fails the check. Returns {ok, missing, explained, counts}."""
     missing: dict = {}
     explained: dict = {}
+    for which, state in (("before", before), ("after", after)):
+        if state.get("inventoryError") or state.get("inventoryComplete") is False:
+            missing[which + "Inventory"] = ["incomplete inventory"]
     for key in ID_KEYS:
         b = set(before.get(key) or [])
         a = set(after.get(key) or [])

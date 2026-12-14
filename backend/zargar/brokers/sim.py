@@ -184,6 +184,9 @@ class _Working:
     eligible_at: int          # epoch ms — simulated submit latency
     triggered: bool = False   # for stop orders
     waiting_reason: str = ""
+    pending: ExecReport | None = None
+    delivering: bool = False
+    after_fill: str | None = None
 
 
 class SimExecutor(Executor):
@@ -260,6 +263,11 @@ class SimExecutor(Executor):
         False when this executor never held it - e.g. it was accepted by a
         previous process and lost in a restart - so the manager can close it."""
         async with self._lock:
+            w = self._working.get(order_id)
+            if w is not None and w.pending is not None:
+                # Already matched. Do not turn an outstanding report into a
+                # cancellation, or signal a lost order to the manager.
+                return True
             w = self._working.pop(order_id, None)
             if w and w.order.oca_group:
                 self._oca.get(w.order.oca_group, set()).discard(order_id)
@@ -271,13 +279,11 @@ class SimExecutor(Executor):
     async def on_quote(self, q: Quote) -> None:
         """Check working orders against a fresh quote."""
         now = self.clock()
-        fills: list[tuple[_Working, float]] = []
-        cancels: list[str] = []
         waiting = []
         async with self._lock:
             for oid, w in list(self._working.items()):
                 o = w.order
-                if o.symbol != q.symbol or now < w.eligible_at or q.halted:
+                if w.pending is not None or o.symbol != q.symbol or now < w.eligible_at or q.halted:
                     continue
                 sec = str(getattr(o, "sec_type", "") or "").upper()
                 if self._option_sessions and sec == "OPT" and not option_session_open(now):
@@ -307,27 +313,46 @@ class SimExecutor(Executor):
                 w.waiting_reason = ""
                 price = self._try_fill(w, q)
                 if price is not None:
-                    fills.append((w, price))
-                    del self._working[oid]
+                    w.pending = ExecReport(
+                        kind="fill", order_id=o.id, ts=now, fill_qty=o.qty, fill_price=round(price, 4),
+                        commission=self._commission(o),
+                        evidence={**self.quote_evidence(q, now), "eligibleAt": w.eligible_at,
+                                  "slippageBps": self._slippage_bps, "sizeImpactBps": self._size_impact_bps})
                     if o.oca_group:
-                        group = self._oca.pop(o.oca_group, set())
-                        group.discard(oid)
-                        for sibling in group:
-                            if sibling in self._working:
-                                del self._working[sibling]
-                                cancels.append(sibling)
+                        for sibling in self._oca.get(o.oca_group, set()) - {oid}:
+                            other = self._working.get(sibling)
+                            if other and other.pending is None:
+                                other.after_fill = oid
+                                other.pending = ExecReport(kind="cancelled", order_id=sibling,
+                                                           reason="oca_sibling_filled")
+            # Reserve under lock, but emit outside it. A callback can re-enter
+            # via bracket submission or a shadow sibling cancellation.
+            batch = [w for w in self._working.values() if w.pending and not w.delivering
+                     and (w.order.symbol == q.symbol or w.after_fill)]
+            for w in batch:
+                w.delivering = True
+        try:
+            for w in sorted(batch, key=lambda item: bool(item.after_fill)):
+                if w.after_fill and w.after_fill in self._working:
+                    continue
+                if self.on_report is None:
+                    continue
+                await self.emit(w.pending)
+                # A retry after failure retains the exact execution, price and
+                # trigger evidence. An acknowledged match cannot fill again.
+                oid = w.order.id
+                if self._working.get(oid) is w:
+                    del self._working[oid]
+                    group = w.order.oca_group
+                    if group and group in self._oca:
+                        self._oca[group].discard(oid)
+                        if not self._oca[group]:
+                            del self._oca[group]
+        finally:
+            for w in batch:
+                w.delivering = False
         for report in waiting:
             await self.emit(report)
-        for sibling in cancels:
-            await self.emit(ExecReport(kind="cancelled", order_id=sibling, reason="oca_sibling_filled"))
-        for w, price in fills:
-            o = w.order
-            await self.emit(ExecReport(
-                kind="fill", order_id=o.id, ts=now, fill_qty=o.qty, fill_price=round(price, 4),
-                commission=self._commission(o),
-                evidence={**self.quote_evidence(q, now), "eligibleAt": w.eligible_at,
-                    "slippageBps": self._slippage_bps, "sizeImpactBps": self._size_impact_bps},
-            ))
 
     def quote_rejection(self, order, q, at):
         if not all(math.isfinite(v) for v in (q.bid, q.ask, q.ts, q.source_ts, q.bid_size, q.ask_size)) or not 0 < q.bid <= q.ask or min(q.bid_size, q.ask_size) < 0:

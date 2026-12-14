@@ -82,7 +82,7 @@ export function OptionTicket({ contract }: { contract: string | null }) {
   }, [caps.data]);
 
   const realPortfolios = useMemo(
-    () => portfolios.filter((p) => p.kind === "live" || p.kind === "paper"), [portfolios]);
+    () => portfolios.filter((p) => p.kind === "live"), [portfolios]);
   const practicePortfolios = useMemo(
     () => portfolios.filter((p) => p.kind === "sim"), [portfolios]);
   const modeDefault = useMemo(() => {
@@ -98,7 +98,12 @@ export function OptionTicket({ contract }: { contract: string | null }) {
     // practice: only a CONFIGURED default pre-fills; with none the ticket asks
     return practicePortfolios.find((p) => p.id === defaultPid)?.id;
   }, [mode, realPortfolios, practicePortfolios, capByPid, defaultPid]);
-  const pid = portfolioId || modeDefault || "";
+  useEffect(() => { setConfirming(null); }, [mode]);
+  const selection = portfolios.find((p) => p.id === portfolioId);
+  // Never redirect an explicit selection to a different account when changing views.
+  const pid = portfolioId
+    ? (selection?.kind === (mode === "live" ? "live" : "sim") ? selection.id : "")
+    : (modeDefault || "");
   const portfolio = portfolios.find((p) => p.id === pid);
   const cap = capByPid.get(pid);
 
@@ -398,7 +403,7 @@ export function OptionTicket({ contract }: { contract: string | null }) {
         )}
       </div>
 
-      {confirming && portfolio && (
+      {confirming && portfolio && confirming.portfolio_id === portfolio.id && (
         <ConfirmOrderDialog
           intent={confirming}
           portfolio={portfolio as Portfolio}

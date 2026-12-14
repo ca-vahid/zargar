@@ -1,11 +1,20 @@
-"""Scout routes (research only). Reads: candidates (with both lanes' verdicts, lane-book entries, SEC
-links), lanes (per-book after-cost P&L), status (ingest, spend vs budget, schedule, settings, reports).
-No route places an order or changes a setting (settings go through the generic /api/settings).
+"""Scout research and paper results, plus explicit standing-order permission management.
+The permission endpoints never submit an order. The server validates the owner again at activation.
 
 NOTE: no `from __future__ import annotations` - see api/app.py.
 """
-from fastapi import HTTPException
+import datetime as dt
+
+from fastapi import HTTPException, Query, Request
 from pydantic import BaseModel
+
+
+class PermissionRequest(BaseModel, extra="forbid", strict=True):
+    portfolioId: str
+    lane: str
+    cap: float
+    risk: float
+    confirm: str
 
 
 class DossierRequest(BaseModel):
@@ -33,7 +42,8 @@ def build_scout_routes(app, eng, auth, config) -> None:
     @app.get("/api/scout/lanes", dependencies=[auth])
     async def scout_lanes():
         svc = _svc(eng)
-        await svc.desk.sync_entries()
+        if not getattr(eng, "read_only_preview", False):
+            await svc.desk.sync_entries()
         return await svc.desk.lanes()
 
     @app.get("/api/scout/dossiers", dependencies=[auth])
@@ -60,14 +70,70 @@ def build_scout_routes(app, eng, auth, config) -> None:
     async def scout_reports(limit: int = 10):
         return await _svc(eng).desk.reports(limit=min(60, max(1, limit)))
 
-    # ---- the research agent (PLAN section 9; simulated research books only)
+    # ---- research, a separate broker paper panel and the owner's explicit standing permission
+    @app.post("/api/scout/permission", dependencies=[auth])
+    async def authorize_scout(body: PermissionRequest, request: Request):
+        from ..auth import client_class
+        user = getattr(request.state, "user", None) or {}
+        if (not config.google_client_id or not config.google_allowed_emails
+                or client_class(request) != "desktop" or user.get("provider") != "google"):
+            raise HTTPException(403, "Sign in on desktop to authorize a live order")
+        try:
+            return await eng.scout_permission.authorize(body.portfolioId, body.lane, body.cap, body.risk, body.confirm)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/scout/permission/revoke", dependencies=[auth])
+    async def revoke_scout():
+        await eng.scout_permission.revoke()
+        return {"active": False}
+
+    @app.get("/api/scout/lab", dependencies=[auth])
+    async def scout_lab(days: int = Query(default=60, ge=1, le=365), day: dt.date | None = None):
+        """Recompute the shadow analysis using stored inputs only, independent of page traffic."""
+        from ..techniques.scout.form4 import ET
+        from ..techniques.scout.lab import report
+
+        end = dt.datetime.now(ET).date()
+        start = end - dt.timedelta(days=days - 1)
+        if day is not None and not start <= day <= end:
+            raise HTTPException(422, "Choose a session inside the comparison window.")
+        async with eng.sf() as session:
+            # All reads, including the matched cohort, see the same committed generation.
+            await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            return await report(session, start, end, day)
+
     @app.get("/api/scout/agent", dependencies=[auth])
     async def scout_agent():
         svc = _svc(eng)
-        await svc.desk.sync_entries()
-        await svc.agent.enrich_cases()
-        lanes = [l for l in await svc.desk.lanes() if l["lane"].startswith("agent_")]
+        if not getattr(eng, "read_only_preview", False):
+            await svc.desk.sync_entries()
+            await svc.agent.enrich_cases()
+        books = await svc.desk.lanes()
+        lanes = [l for l in books if l["lane"].startswith("agent_")]
+        paper = next((l for l in books if l["lane"] == "paper"), None)
+        pid = str(svc.s("paper_portfolio_id", "") or "")
+        account = eng.positions.portfolio(pid) if pid else None
+        if getattr(eng, "read_only_preview", False):
+            reason = "Broker data is disabled in this local preview"
+        elif not svc.s("paper_enabled", False):
+            reason = "Paper route off"
+        elif not account or account.get("kind") != "paper":
+            reason = "Paper account missing or misconfigured"
+        elif eng.settings.get("ibkr.paper_portfolio_id" if eng._paired else "ibkr.portfolio_id") != pid:
+            reason = "Paper account is not the linked broker account"
+        else:
+            reason = eng.orders.entry_block(account, "scout") or eng.orders.account_mismatch(pid) or eng.trading_halted(pid) or None
         return {"runs": await svc.agent.runs(limit=20), "scorecard": await svc.agent.scorecard(),
+                "paper": {"lane": paper, "routeWarning": str(reason) if reason else None},
+                "readOnlyPreview": bool(getattr(eng, "read_only_preview", False)),
+                "alertsEnabled": svc.s("alerts_enabled", False) is True,
+                "paired": eng._paired,
+                "permission": eng.scout_permission.status(),
+                "paperMode": eng.settings.get("trading.paper_mode", "follow"),
+                "lastPaperSync": eng._gateway_snapshots[eng._paired][0].isoformat()
+                    if eng._paired in eng._gateway_snapshots and eng._gateway_snapshots[eng._paired][2]["portfolioId"] == pid else None,
+                "limitEnd": svc.s("agent_limit_end", "15:30"),
                 "lessons": await svc.agent.lessons(), "lanes": lanes,
                 "enabled": bool(svc.s("agent_enabled", True)),
                 "schedule": [j for j in eng.scheduler.status() if j["name"].startswith("scout_agent")]}

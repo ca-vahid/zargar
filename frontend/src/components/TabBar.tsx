@@ -16,13 +16,14 @@ import {
 /** Phone navigation: five thumb-reachable tabs; everything else lives in More. */
 const TABS: { key: Page; label: string; icon: React.ReactNode }[] = [
   { key: "armed", label: "Now", icon: <IconArmed /> },
-  { key: "trade", label: "Trade", icon: <IconTrade /> },
+  { key: "scout", label: "Scout", icon: <IconTechnique /> },
   { key: "inbox", label: "Tips", icon: <IconSignals /> },
   { key: "portfolios", label: "Portfolio", icon: <IconPortfolios /> },
 ];
 
 const MORE: { key: Page; label: string; icon: React.ReactNode; sub?: string }[] = [
   { key: "dashboard", label: "Dashboard", icon: <IconDashboard /> },
+  { key: "trade", label: "Trade", icon: <IconTrade /> },
   { key: "ledger", label: "Ledger", icon: <IconLedger /> },
   { key: "options", label: "Options", icon: <IconOptions /> },
   { key: "watchlists", label: "Watchlists", icon: <IconWatchlist /> },
@@ -115,8 +116,8 @@ function MoreSheet({ onClose }: { onClose: () => void }) {
         ))}
       </div>
       <div className="more-group">
-        <div className="more-group-title"><IconTechnique /> Techniques</div>
-        {retiredLast(techniques).map((t) => (
+        {techniques.some(t => !t.retired && !TABS.some(tab => tab.key === t.page)) && <div className="more-group-title"><IconTechnique /> Techniques</div>}
+        {retiredLast(techniques.filter(t => !t.retired && !TABS.some(tab => tab.key === t.page))).map((t) => (
           <button type="button" key={`technique-${t.id}`} className={`more-item more-item--sub ${page === t.page ? "active" : ""} ${t.retired ? "retired" : ""}`}
             onClick={() => go(t.page as Page)}>
             <span className="nav-sub-dot" aria-hidden="true" /><span>{t.label}</span>
@@ -177,7 +178,7 @@ function MoreSheet({ onClose }: { onClose: () => void }) {
           title="Turn on real-order routing?"
           danger
           confirmLabel="Route real orders"
-          body={<p style={{ margin: 0 }}>Orders for live and paper accounts will route to the broker. Every order still passes the risk gate. The view does not change.</p>}
+          body={<p style={{ margin: 0 }}>Enables real orders. Paper follows this switch only in legacy mode. Every order still passes the risk gate. The view does not change.</p>}
           onConfirm={() => { setConfirmLive(false); void setRouting("live"); }}
           onCancel={() => setConfirmLive(false)}
         />

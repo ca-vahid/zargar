@@ -1,7 +1,11 @@
 // Scout agent (2026-10-14, PLAN section 9): a tool-using research agent proposes up to three swing trades each
 // morning; code checks and sizes them; simulated research books trade them beside a random twin and the screen.
 // This tab shows the scoreboard, the graduation gate, each day's proposals with their cited evidence, and lessons.
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { fmtDateTime, fmtMoney } from "../lib/format";
+import type { PaperDiscrepancy } from "../types";
+import { useViewport } from "../lib/viewport";
+import { useWorkspace } from "../lib/workspace";
 import { Collapse, DisclosureHead } from "../components/Collapse";
 import { SymIcon } from "../components/SymIcon";
 import { EmptyState, ErrorState, Spinner } from "../components/ui";
@@ -41,11 +45,22 @@ function diffText(x: ScoutAgentDiff) {
 
 export function AgentTab() {
   const st = useAsync(() => api.scoutAgent(), []);
+  useEffect(() => {
+    const refresh = () => { if (!document.hidden) st.reload(); };
+    const id = window.setInterval(refresh, 120000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [st.reload]);
   if (st.loading && !st.data) return <Spinner label="loading the agent…" />;
   if (st.error) return <ErrorState message={st.error} onRetry={st.reload} />;
   const v = st.data as ScoutAgentView;
   return (
     <>
+      <PaperAccount v={v} onReload={st.reload} />
+      {!v.readOnlyPreview && <Permissions v={v} onReload={st.reload} />}
       <Today v={v} onReload={st.reload} />
       <Scoreboard v={v} />
       <Gate v={v} />
@@ -54,6 +69,175 @@ export function AgentTab() {
       <Lessons v={v} />
     </>
   );
+}
+
+const sourceNames: Record<string, string> = {
+  agent_screen: "Screen", agent_claude: "Claude", agent_gpt: "GPT", unknown: "Unattributed",
+};
+const skipNames: Record<string, string> = {
+  capacity: "At capacity", limit: "Limit expired", reconciliation: "Awaiting reconciliation",
+  window: "Window missed", spread: "Spread too wide", unfilled: "Unfilled", other: "Other skips",
+};
+
+function Discrepancy({ item }: { item: PaperDiscrepancy }) {
+  const { brokerQty: qty, observedStops: stops } = item;
+  return <div className="scout-lot">
+    <div><strong>{item.ticker}</strong> · {item.entryDate} · {item.reason}</div>
+    <div>Scout {item.qty ?? "—"} · Broker {qty ?? "unknown"}</div>
+    <div>
+      {stops == null ? "Stop status unavailable" : !stops.length
+        ? "No stop seen in this session" : stops.map((s, i) => (
+          <div key={i}>
+            {s.remaining} × ${fmtMoney(s.price)} · {s.tif} · {s.status}
+            <div className={s.localStatus === "CANCELLED" ? "neg" : "muted"}>
+              {s.localStatus ? `Matching order in Zargar · ${s.localStatus}` : "No matching local reference"}
+            </div>
+          </div>
+        ))}
+    </div>
+    {qty === 0 && <div className="scout-exit-note">No shares reported. Check the statement for the exit or adjustment.</div>}
+  </div>;
+}
+
+function PaperAccount({ v, onReload }: { v: ScoutAgentView; onReload: () => void }) {
+  const lane = v.paper?.lane;
+  const actual = lane?.brokerResults;
+  const warning = v.paper ? v.paper.routeWarning : "Paper status unavailable";
+  const blocked = !!lane?.unresolved;
+  const net = actual?.closedNet;
+  const reasons = Object.entries(actual?.skipCounts ?? {});
+  return (
+    <section className="panel mb scout-paper" aria-label="Scout broker paper account">
+      <div className="panel-head">Broker paper account
+        {v.paperMode && <span className="status-pill dim">{v.paired ? "Separate gateways" : "Single gateway"}</span>}
+        <span style={{flex:1}} />
+        <button type="button" className="chip-btn" onClick={onReload}>Refresh</button>
+      </div>
+      <div className="panel-body">
+        <div className="scout-paper-line">
+          {warning && <strong className={v.readOnlyPreview ? "muted" : "neg"} role="status">{warning}</strong>}
+          {v.paperMode && <span className="muted">Paper routing {v.paperMode === "follow"
+            ? v.paired ? "off until selected" : "follows real routing" : v.paperMode} · Last sync {fmtDateTime(v.lastPaperSync)}</span>}
+        </div>
+        {lane && <>
+          {blocked && <div role="alert" className="scout-review">
+            <b>New paper entries blocked · {lane.unresolved} to reconcile</b>
+            {lane.unresolvedTrades?.map((t, i) => <Discrepancy key={i} item={t} />)}
+            <div className="muted">Check holdings and orders at the broker. These positions still count toward the cap.</div>
+          </div>}
+          <div className="scout-paper-grid">
+            <div><span>Closed after fees · USD</span>
+              <b className={net == null ? "" : net < 0 ? "neg" : net > 0 ? "pos" : ""}>{money(actual?.closedNet)}</b>
+              <small>{actual?.matched ?? 0} of {lane.closed} closed trades matched</small></div>
+            <div><span>Commissions</span>
+              <b>{actual?.commissions != null ? "$" + fmtMoney(actual.commissions) : "—"}</b>
+              <small>Matched round trips</small></div>
+            <div><span>Closed-trade drawdown</span>
+              <b>{actual?.closedDrawdown != null ? "$" + fmtMoney(actual.closedDrawdown) : "—"}</b>
+              <small>From realized peak</small></div>
+            <div><span>Profitable trades</span>
+              <b>{actual?.matched ? `${actual.wins} / ${actual.matched}` : "—"}</b>
+              <small>After fees</small></div>
+          </div>
+          <div className="scout-paper-line">
+            <span>Last entry {fmtDateTime(actual?.lastFill)}</span>
+            {actual?.sessions != null && <span>{actual.sessions} entry sessions since {actual.firstSession}</span>}
+            <span>{lane.open} open · {lane.pending ?? 0} pending · {lane.skipped} skipped or unfilled</span>
+          </div>
+          {!!lane.brokerHeld?.length && <div className="muted">
+            Broker stops only · {lane.brokerHeld.map(x => x.ticker + " × " + x.qty + " at " + money(x.price)).join(" · ")}.
+            These holdings count toward the position limit. Scout will not replace their stops.
+          </div>}
+          {actual && <div className="scout-source-summary">
+            {Object.entries(actual.sources).map(([source, result]) => (
+              <span key={source}><b>{sourceNames[source] ?? source}</b> {result.filled}/{result.plans} plans filled</span>
+            ))}
+          </div>}
+          {reasons.length > 0 && <details><summary>Why plans did not fill</summary>
+            <div className="scout-source-summary">
+              {reasons.map(([k,n]) => <span key={k}>{skipNames[k] ?? k} <b>{n}</b></span>)}
+            </div>
+          </details>}
+          <div className="muted">{lane.realizedEstimated === false ? "Recorded fees" : "Fee estimate"} · Closed {money(lane.realizedNet)}
+            {" · "}{lane.totalNet == null ? "Total unavailable" : "Estimated total " + money(lane.totalNet)}</div>
+          {lane.openTrades.map(t => <div key={t.id}>{t.ticker} · {t.qty} shares · {money(t.openNetPnl)} estimated</div>)}
+        </>}
+        {v.paper && !lane && <div className="muted">No paper plans recorded yet.</div>}
+      </div>
+    </section>
+  );
+}
+
+function Permissions({ v, onReload }: { v: ScoutAgentView; onReload: () => void }) {
+  const portfolios = useStore(s => s.portfolios);
+  const user = useStore(s => s.auth.user);
+  const { isDesktop } = useViewport();
+  const ws = useWorkspace();
+  const [pid, setPid] = useState("");
+  const [lane, setLane] = useState("claude");
+  const [cap, setCap] = useState("");
+  const [risk, setRisk] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const change = async (fn: () => Promise<unknown>) => {
+    setBusy(true); setError("");
+    try { await fn(); setConfirm(""); onReload(); }
+    catch (e) { setError(String(e)); }
+    finally { setBusy(false); }
+  };
+  const g = v.permission;
+  if (!v.paperMode) return null;
+  return <section className="panel mb">
+    <div className="panel-head">Scout controls</div>
+    <div className="panel-body">
+      <div className="scout-paper-line">
+        <button className="chip-btn" disabled={busy} onClick={() => change(() => api.patchSettings({"techniques.scout.alerts_enabled": !v.alertsEnabled}))}>
+          {v.alertsEnabled ? "Turn off idea alerts" : "Enable idea alerts"}
+        </button>
+        {isDesktop && <label>Broker paper entries{" "}
+          <select value={v.paperMode} disabled={busy} onChange={e => {
+            const mode = e.target.value;
+            if (mode === "off" || window.confirm("Change routing for all broker paper entries? Existing exits continue.")) {
+              void change(() => api.patchSettings({"trading.paper_mode": mode}));
+            }
+          }}>
+            <option value="follow">{v.paired ? "Off until selected" : "Follow real routing"}</option>
+            <option value="off">Off</option>
+            {v.paired && <option value="scout">Scout only</option>}
+            <option value="on">Independent · All techniques</option>
+          </select></label>}
+      </div>
+      <div className="muted">Alerts are informational. Changing the view never grants permission.</div>
+      {g ? <div role="alert">
+        <b>Live authorization · {g.lane} · {g.symbol ?? "waiting for a new idea"}</b>
+        <div>{portfolios.find(p => p.id === g.portfolioId)?.name ?? "Account unavailable"} · One share · Max ${g.cap} · Planned risk ${g.risk} · Ends {new Date(g.expires).toLocaleString()}</div>
+        <button className="danger-btn" disabled={busy} onClick={() => change(() => api.post("/api/scout/permission/revoke"))}>Revoke new entries</button>
+        <div>Check Standing orders for any order already sent. Revocation leaves working orders and exits intact.</div>
+      </div> : <div>Automatic real-money entries off</div>}
+      {!g && isDesktop && ws === "live" && v.paired && user && v.paper && !v.paper.lane?.unresolved && (
+        <details>
+          <summary>Review one live authorization</summary>
+          <p>Real money. The first eligible new limit idea from this model can buy one share today after 10:00 ET. Authorization ends by 15:30 ET or earlier on short days. Target and stop percentages use the first target and planned stop relative to the limit. Actual losses can exceed planned risk. Existing orders can remain working after expiry.</p>
+          <div style={{display:"flex", flexWrap:"wrap", gap:12}}>
+            <label>Account <select value={pid} onChange={e => {setPid(e.target.value);setConfirm("");}}>
+              <option value="">Choose a USD real account</option>
+              {portfolios.filter(p => p.kind === "live" && p.venue === "ibkr" && !p.archived && p.baseCurrency === "USD")
+                .map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select></label>
+            <label>Model <select value={lane} onChange={e => {setLane(e.target.value);setConfirm("");}}>
+              <option value="claude">Claude</option><option value="gpt">GPT</option>
+            </select></label>
+            <label>Max spend USD <input type="number" min="0" step="0.01" value={cap} onChange={e => {setCap(e.target.value);setConfirm("");}} /></label>
+            <label>Planned risk USD <input type="number" min="0" step="0.01" value={risk} onChange={e => {setRisk(e.target.value);setConfirm("");}} /></label>
+            <label>Type AUTHORIZE ONE LIVE SHARE <input autoComplete="off" value={confirm} onChange={e => setConfirm(e.target.value)} /></label>
+            <button className="danger-btn" disabled={busy || !pid || !(+cap > +risk && +risk > 0) || confirm !== "AUTHORIZE ONE LIVE SHARE"}
+              onClick={() => change(() => api.post("/api/scout/permission", {portfolioId:pid, lane, cap:+cap, risk:+risk, confirm}))}>Authorize real money</button>
+          </div>
+        </details>)}
+      {error && <div className="neg" role="alert">{error}</div>}
+    </div>
+  </section>;
 }
 
 function Today({ v, onReload }: { v: ScoutAgentView; onReload: () => void }) {
@@ -69,13 +253,13 @@ function Today({ v, onReload }: { v: ScoutAgentView; onReload: () => void }) {
   };
   return (
     <div className="panel mb">
-      <div className="panel-head">Agent <span className="sub">{v.enabled ? `runs at ${at} ET on session days; entries 10:00–11:30 ET` : "off (techniques.scout.agent_enabled)"}</span>
+      <div className="panel-head">Agent <span className="sub">{v.enabled ? `runs at ${at} ET${v.limitEnd ? " · limit checks through " + v.limitEnd + " ET on full sessions" : ""}` : "off (techniques.scout.agent_enabled)"}</span>
         <span style={{ flex: 1 }} />
-        {v.enabled && <button className="chip-btn" disabled={busy} onClick={run}>{busy ? "starting…" : "Run now"}</button>}
+        {!v.readOnlyPreview && v.enabled && <button className="chip-btn" disabled={busy} onClick={run}>{busy ? "starting…" : "Run now"}</button>}
       </div>
       <div className="panel-body">
         {err && <div className="neg">{err}</div>}
-        {!todays.length ? <span className="muted">No run yet. The first scheduled run is the next session's morning.</span> : (
+        {!todays.length ? <span className="muted">{v.enabled ? "No agent run recorded yet." : "Scheduled agent runs are off."}</span> : (
           <div className="scout-agent-today">
             <span className="muted">{shortDay(day)}</span>
             {todays.map((r) => {
@@ -99,7 +283,7 @@ function Scoreboard({ v }: { v: ScoutAgentView }) {
   const sc = v.scorecard;
   return (
     <div className="panel mb">
-      <div className="panel-head">Scoreboard <span className="sub">closed trades, after fees · R = result ÷ planned risk · sample from {shortDay(sc.sampleStart)}</span></div>
+      <div className="panel-head">Simulation results <span className="sub">closed trades, after fees · R = result ÷ planned risk · sample from {shortDay(sc.sampleStart)}</span></div>
       <div className="scout-agent-scroll"><table className="tbl">
         <thead><tr><th>Book</th><th className="num">Closed</th><th className="num">Mean R</th><th className="num">Hit</th>
           <th className="num">vs SPY</th><th className="num">Net</th><th className="num">Open</th></tr></thead>
@@ -203,6 +387,7 @@ function ProposalCard({ p }: { p: ScoutAgentProposal }) {
         {p.twin?.ticker && <span className="muted">· random twin {p.twin.ticker}</span>}
       </div>
       {plan?.thesis && <div>{plan.thesis}</div>}
+      {c.ok && <div className="muted">Trade Check · {p.tradeCheck?.summary ?? "Unavailable at proposal time"}</div>}
       {plan?.invalidation && <div className="muted">Wrong if: {plan.invalidation}</div>}
       {!c.ok && <div className="neg">{c.reasons.join("; ")}</div>}
       {c.notes.length > 0 && <div className="muted">{c.notes.join("; ")}</div>}

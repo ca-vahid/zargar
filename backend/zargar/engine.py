@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import datetime as dt
 import logging
+import math
 
 from sqlalchemy import func, select
 
@@ -17,7 +18,7 @@ from .db import create_all, make_engine, make_session_factory
 from .domain import now_ms, OrderStatus, new_id
 from .events import Journal
 from .marketdata import BarAggregator, BarPersister, QuoteCache, load_bars, persist_bars
-from .models import BarRow, Order, Portfolio, Watchlist
+from .models import Order, Portfolio, Watchlist
 from .orders import OrderManager
 from .portfolio import ET, PositionKeeper
 from .risk import HaltState, RiskGate
@@ -26,6 +27,15 @@ from .settings_service import SettingsService
 log = logging.getLogger("zargar.engine")
 
 DEFAULT_WATCHLIST = ["AAPL", "MSFT", "NVDA", "TSLA", "AMD", "SPY", "SHOP.TO", "TD.TO"]
+
+
+# Only transient summary failures get grace. Unknown causes, bad data and
+# identity failures must page immediately. Entry guards never get grace.
+_ROUTINE_SYNC_REFUSALS = frozenset({
+    "account summary timed out", "account summary unavailable",
+    "gateway disconnected", "gateway session changed during summary",
+})
+_SYNC_PAGE_AFTER = 3
 
 
 class Engine:
@@ -55,7 +65,20 @@ class Engine:
 
         # Executors / feeds are attached in start() (sim always; ibkr when configured)
         self.sim_executor = None
-        self.ibkr = None            # IBKRBroker (feed+executor) when configured
+        self.ibkr = None            # primary IBKR connection
+        self.paper_ibkr = None
+        from .execution.scout_permission import ScoutPermission
+        self.scout_permission = ScoutPermission(self)
+        self._ibkr_sync_locks = {False: asyncio.Lock(), True: asyncio.Lock()}
+        self._gateway_cash = {}
+        self._gateway_sync_keys = {}
+        self._gateway_snapshots = {}
+        self._sync_alerted: set[bool] = set()
+        self._sync_refusals: dict[bool, int] = {}
+        self._paper_observation = None
+        self._paired = bool(config.ibkr_paper_port)
+        self.retired = (frozenset(("enhanced_market", "team2", "flow", "options_cartel"))
+                        if config.scout_tips_only else frozenset())
         self.snaptrade = None       # SnapTradeBroker (executor) when configured
         self.snaptrade_sync = None  # SnapTradeSync (account/balance/position sync)
         self._snaptrade_client = None
@@ -107,6 +130,9 @@ class Engine:
                                         stock_sessions=bool(getattr(self.config, "sim_stock_sessions", True)),
                                         max_spread_pct=float(getattr(self.config, "sim_max_spread_pct", 0.05) or 0.0),
                                         max_option_spread_pct=float(getattr(self.config, "sim_max_option_spread_pct", 0.0) or 0.0))
+        if self._paired:
+            from .brokers.pair import gateway_bindings
+            bindings = gateway_bindings(self)
         if self.config.broker == "ibkr":
             try:
                 from .brokers.ibkr import IBKRBroker
@@ -115,6 +141,15 @@ class Engine:
                     host=self.config.ibkr_host, port=self.config.ibkr_port,
                     client_id=self.config.ibkr_client_id, on_quote=self.quotes.on_quote,
                     quotes=quotes, exec_seen=self._execution_exists, on_state=self._ibkr_state)
+                if self._paired:
+                    from .brokers.pair import bind
+                    bind(self, self.ibkr, *bindings["live"])
+                    self.paper_ibkr = IBKRBroker(
+                        host=self.config.ibkr_host, port=self.config.ibkr_paper_port,
+                        client_id=self.config.ibkr_paper_client_id, on_quote=self.quotes.on_quote,
+                        quotes=False, exec_seen=self._execution_exists,
+                        on_state=lambda kind, data: self._ibkr_state(kind, data, paper=True))
+                    bind(self, self.paper_ibkr, *bindings["paper"])
                 if quotes:
                     # legacy: IBKR market data replaces the feed (must connect before the feed starts)
                     await self.ibkr.start()
@@ -122,6 +157,8 @@ class Engine:
                 # executor-only (default): connects after the order manager is wired (below), so execution reports
                 # caught up at connect time have a receiver
             except Exception as exc:  # pragma: no cover - depends on gateway
+                if self._paired:
+                    raise
                 log.error("IBKR adapter setup failed (%s)", exc)
                 await self.journal.append(ev.BROKER_DISCONNECTED, {"broker": "ibkr", "error": str(exc)})
         # SnapTrade venue (Wealthsimple / Webull through the aggregator)
@@ -206,11 +243,17 @@ class Engine:
         self.orders = OrderManager(
             self.sf, self.bus, self.journal, self.risk, self.settings,
             self.positions, self.quotes, self.executor_for, self.ensure_symbol)
+        self.orders.retired = self.retired
+        self.orders.paired = self._paired
+        self.orders.gateway_block = self.gateway_block
         self.sim_executor.on_report = self.orders.on_report
         # a restart must not empty the sim book: resting stops/limits come back, stale market orders are cancelled
         await self.orders.restore_sim_book()
         if self.ibkr is not None:
-            self.ibkr.on_report = self.orders.on_report
+            if not self._paired:
+                self.ibkr.on_report = self.orders.on_report
+            else:
+                self._tasks.append(asyncio.create_task(self.paper_ibkr.start(), name="ibkr-paper-start"))
             if not bool(getattr(self.config, "ibkr_quotes", False)):
                 # 2026-10-05 21:36 PT (00:36 ET, IBKR's nightly maintenance): a gateway request that never answered held
                 # the WHOLE boot - the API never came up. The IBKR connect + catch-up + sync now run in the background;
@@ -244,14 +287,14 @@ class Engine:
         if isinstance(self.feed, _Hybrid):
             startup = [s for s in await self._startup_symbols()]
             asyncio.create_task(self.seed_today_exchange_bars(startup), name="f80-seed-today")
-        self._tasks = [
+        self._tasks.extend([
             asyncio.create_task(self._quote_consumer(), name="quote-consumer"),
             asyncio.create_task(self._bar_persister.run(), name="bar-persister"),
             asyncio.create_task(self._equity_snapshotter(), name="equity-snapshots"),
             asyncio.create_task(self._daily_loss_monitor(), name="daily-loss-monitor"),
             asyncio.create_task(self._event_loop_monitor(), name="event-loop-monitor"),
             asyncio.create_task(self._host_memory_monitor(), name="host-memory-monitor"),
-        ]
+        ])
         # 2026-09-17 (PFU-01): the engine stamps its own pid so the watchdog binds liveness to THIS process
         try:
             import os as _os
@@ -275,6 +318,8 @@ class Engine:
             self._tasks.append(asyncio.create_task(self._feed_monitor(), name="feed-monitor"))
         if self.ibkr is not None:
             self._tasks.append(asyncio.create_task(self._ibkr_sync_loop(), name="ibkr-sync"))
+            if self.paper_ibkr is not None:
+                self._tasks.append(asyncio.create_task(self._ibkr_sync_loop(paper=True), name="ibkr-paper-sync"))
         if self.snaptrade_sync is not None:
             self._tasks.append(
                 asyncio.create_task(self.snaptrade_sync.run(), name="snaptrade-sync"))
@@ -352,6 +397,8 @@ class Engine:
                 with contextlib.suppress(BaseException):
                     await t
             await self.ibkr.stop()
+        if self.paper_ibkr is not None:
+            await self.paper_ibkr.stop()
         if self.snaptrade is not None:
             await self.snaptrade.stop()
         if getattr(self, "_snaptrade_client", None) is not None:
@@ -390,7 +437,15 @@ class Engine:
         async with self.sf() as session:
             for wl in (await session.execute(select(Watchlist))).scalars():
                 symbols.extend(wl.symbols or [])
+        # Historical positions with realized P&L are returned here too. Avoid
+        # a blocking chain lookup per expired contract on every boot. Settlement
+        # and restoration of open positions are separate from quote subscriptions.
+        from .options import occ
+        today = dt.datetime.now(ET).date()
         for pos in self.positions.positions_list():
+            contract = occ.parse(pos["symbol"]) if pos.get("secType") == "OPT" else None
+            if contract is not None and contract.is_expired(today):
+                continue
             symbols.append(pos["symbol"])
         default_sym = str(self.settings.get("ui.default_symbol", "AAPL"))
         symbols.append(default_sym)
@@ -507,55 +562,165 @@ class Engine:
         async with self.sf() as session:
             return (await session.get(Execution, exec_id)) is not None
 
-    async def _ibkr_state(self, kind: str, data: dict) -> None:
+    async def _ibkr_state(self, kind: str, data: dict, *, paper=False) -> None:
+        broker = self.paper_ibkr if paper else self.ibkr
+        if self._paired:
+            data = {k: v for k, v in data.items() if k != "accounts"}
+            data["gateway"] = "paper" if paper else "live"
+        if kind == "identity_refused":
+            self._gateway_snapshots.pop(paper, None)
+            role = "paper" if paper else "live"
+            if broker is not None:
+                broker.caught_up = False
+            await self.journal.append("GatewayIdentityRefused", {"gateway": role, "port": data.get("port")})
+            from .desk_alert import escalate
+            await escalate(self, f"IBKR {role} login refused",
+                           "Check the Gateway login. A single matching account is required. Orders remain blocked.",
+                           tag=f"ibkr-{role}-identity", level="critical")
+            return
+        if kind in ("link_lost", "disconnected"):
+            self._gateway_snapshots.pop(paper, None)
+            if broker is not None:
+                broker.caught_up = False
         if kind == "ready":
             # V1.2 (2026-10-05): the adapter's execution catch-up has run - only NOW does the account level-set (a
             # sync before the replay double-counted every fill made while the gateway was away)
             with contextlib.suppress(Exception):
-                await self.sync_ibkr_account()
+                await self.sync_ibkr_account(paper=paper)
             return
         if kind in ("link_lost", "link_restored"):
             await self.journal.append("IbkrLinkLost" if kind == "link_lost" else "IbkrLinkRestored",
                                       {"broker": "ibkr", **data})
             with contextlib.suppress(Exception):
                 from .desk_alert import escalate
-                await escalate(self, "IBKR link " + ("LOST" if kind == "link_lost" else "restored"),
+                await escalate(self, ("IBKR paper link " if paper else "IBKR link ") + ("LOST" if kind == "link_lost" else "restored"),
                                ("IB Gateway lost its connection to IBKR - new IBKR orders are refused; check/re-login "
                                 "the gateway" if kind == "link_lost" else "IB Gateway is talking to IBKR again"),
-                               tag="ibkr-link", level=("critical" if kind == "link_lost" else "info"))
-            if kind == "link_restored" and self.ibkr is not None:
+                               tag="ibkr-paper-link" if paper else "ibkr-link", level=("critical" if kind == "link_lost" else "info"))
+            if kind == "link_restored" and broker is not None:
                 # whatever happened while the link was down (fills, cancels) is replayed before the next level-set
                 with contextlib.suppress(Exception):
-                    await self.ibkr.catch_up()
+                    completed = await broker.catch_up()
+                    broker.caught_up = completed.get("ok", True) and broker.connected
+                    if not broker.caught_up:
+                        broker._schedule_catch_up_retry()
                 with contextlib.suppress(Exception):
-                    await self.sync_ibkr_account()
+                    await self.sync_ibkr_account(paper=paper)
             return
         etype = {"connected": ev.BROKER_CONNECTED, "disconnected": ev.BROKER_DISCONNECTED}.get(kind, "IbkrCaughtUp")
         await self.journal.append(etype, {"broker": "ibkr", **data})
 
-    async def sync_ibkr_account(self) -> dict | None:
+    async def _sync_refused(self, paper: bool, pid: str, reason: str) -> None:
+        # Invalidate before the first await. Each attempt is auditable, but only
+        # the first delivered notification per continuous outage should page.
+        self._gateway_snapshots.pop(paper, None)
+        role = "paper" if paper else "live"
+        if not self._paired:
+            role = (self.positions.portfolio(pid) or {}).get("kind", role)
+        try:
+            await self.journal.append("IbkrSyncSkipped", {
+                "portfolioId": pid, "gateway": role, "reason": reason}, portfolio_id=pid)
+        except Exception:
+            log.exception("Could not journal refused %s account sync", role)
+        self._sync_refusals[paper] = self._sync_refusals.get(paper, 0) + 1
+        if paper in self._sync_alerted:
+            return
+        if reason in _ROUTINE_SYNC_REFUSALS and self._sync_refusals[paper] < _SYNC_PAGE_AFTER:
+            return
+
+        from .approvals.telegram import telegram_configured
+        from .desk_alert import escalate
+        try:
+            # Check before sending: push can prune a dead subscription, and
+            # Telegram may be configured but not attached yet during startup.
+            remote = bool(self.settings.get("mobile.push_subscriptions") or
+                          self.telegram is not None or telegram_configured(self))
+            sent = await escalate(self, f"IBKR {role} sync refused",
+                f"{reason}. Check the Gateway and verify the book's cash and holdings.",
+                tag=f"ibkr-{role}-sync", level="critical")
+        except Exception:
+            log.exception("Could not send %s sync warning", role)
+        else:
+            if isinstance(sent, dict) and (sent.get("push") is True or sent.get("telegram") is True
+                                           or (not remote and sent.get("toast") is True)):
+                self._sync_alerted.add(paper)
+
+    async def sync_ibkr_account(self, *, paper=False) -> dict | None:
+        async with self._ibkr_sync_locks[paper]:
+            try:
+                result = await self._sync_gateway(paper)
+            except Exception:
+                binding = "ibkr.paper_portfolio_id" if paper else "ibkr.portfolio_id"
+                await self._sync_refused(paper, str(self.settings.get(binding, "") or ""), "account sync raised an exception")
+                raise
+            if result is None:
+                self._gateway_snapshots.pop(paper, None)
+            else:
+                self._sync_alerted.discard(paper)
+                self._sync_refusals.pop(paper, None)
+            return result
+
+    async def _sync_gateway(self, paper: bool) -> dict | None:
         """Level-set the linked app book (`ibkr.portfolio_id`) to the IBKR account: the cash balance in
         `ibkr.cash_currency` and the stock positions. A broker sync is a level-set, not P&L."""
-        pid = str(self.settings.get("ibkr.portfolio_id", "") or "")
+        binding = "ibkr.paper_portfolio_id" if paper else "ibkr.portfolio_id"
+        pid = str(self.settings.get(binding, "") or "")
+        broker = self.paper_ibkr if paper else self.ibkr
         pf = self.positions.portfolio(pid) if pid else None
-        if self.ibkr is None or not self.ibkr.connected or pf is None or pf.get("kind") not in ("live", "paper"):
+        if broker is None or not broker.connected:
             return None
-        if not getattr(self.ibkr, "caught_up", True):
+        # A connection probe with no portfolio on either side does not
+        # constitute an account sync. A lost binding on either side does.
+        if pf is None or pf.get("kind") not in ("live", "paper"):
+            if self._paired and (pid or getattr(broker, "bound_portfolio", None)):
+                return await self._sync_refused(paper, pid, "missing or invalid portfolio binding")
+            return None
+        if self._paired and (pid != broker.bound_portfolio or not broker.identity_ok()):
+            return await self._sync_refused(paper, pid, "gateway account binding mismatch")
+        if not getattr(broker, "caught_up", True):
             # V1.2: a (re)connect's execution catch-up has not finished - the periodic sync waits for it
             return None
-        cur = str(self.settings.get("ibkr.cash_currency", "USD") or "USD")
-        st = await self.ibkr.account_state(cash_currency=cur)
+        cur = str(self.settings.get("ibkr.paper_cash_currency" if paper else "ibkr.cash_currency", "USD") or "USD")
+        st = await broker.account_state(cash_currency=cur)
         if st is None:
-            return None
+            reason = getattr(broker, "last_sync_refusal", None) or "account summary unavailable"
+            return await self._sync_refused(paper, pid, reason)
+        # The order guard cannot protect an account sync. A paper login must never
+        # overwrite a real book (or vice versa), even on the first pass after restart.
+        account = str(st.get("account") or "").strip().upper()
+        summary_kind = ("paper" if account.startswith("DU") else "live") if account else None
+
+        def matching_account():
+            return (broker is (self.paper_ibkr if paper else self.ibkr) and broker.connected and getattr(broker, "caught_up", True)
+                    and self.settings.get(binding) == pid
+                    and (not self._paired or (broker.identity_ok() and account == broker.expected_account
+                                              and broker.bound_portfolio == pid))
+                    and summary_kind == pf["kind"]
+                    and getattr(broker, "account_kind", lambda: summary_kind)() == summary_kind)
+
+        if not matching_account():
+            return await self._sync_refused(paper, pid, "account mismatch or unknown")
         # a CASH account may only spend settled cash (re-using unsettled sale proceeds is a good-faith violation):
         # per currency, the lower of the balance and the settled cash IBKR reports for it. 2026-10-04 (user: a C$10,000
         # paper account read as US$10,000): EVERY currency the account holds is converted to the BOOK's currency at the
         # live FX rate - never 1:1. No rate = no level-set this pass (journaled), the previous sync stands.
         book_ccy = str(pf.get("baseCurrency") or "USD").upper()
-        by_cur = dict(st.get("cashByCurrency") or {}) or {cur: float(st["cash"])}
+        by_cur = dict(st.get("cashByCurrency") or {}) or {cur: st["cash"]}
+        # Validate independently of the adapter, before dropping other currencies.
+        values = [st["cash"], *by_cur.values()]
+        if st.get("settledCash") is not None:
+            values.append(st["settledCash"])
+        try:
+            valid_cash = (all(math.isfinite(float(v)) for v in values)
+                          and len({str(k).strip().upper() for k in by_cur}) == len(by_cur))
+        except (TypeError, ValueError, OverflowError):
+            valid_cash = False
+        if not valid_cash:
+            return await self._sync_refused(paper, pid, "invalid cash snapshot")
         # review (2026-10-04): a CASH account may not convert on its own - by default only the book's own currency is
         # spendable; `ibkr.convert_currencies` (paper testing with a CAD account) counts every currency at the FX rate
-        if not bool(self.settings.get("ibkr.convert_currencies", False)):
+        conversion = "ibkr.paper_convert_currencies" if paper else "ibkr.convert_currencies"
+        if not bool(self.settings.get(conversion, False)):
             by_cur = {k: v for k, v in by_cur.items() if str(k).upper() == book_ccy}
         spend, parts, missing = 0.0, {}, []
         for ccy, amt in by_cur.items():
@@ -570,41 +735,48 @@ class Engine:
             # FX markets close for the weekend: the last rate (up to 4 days old) is a far better level-set than none
             r = 1.0 if ccy == book_ccy else (self.positions.fx.rate(ccy, book_ccy)
                                              or self.positions.fx.rate(ccy, book_ccy, max_age_ms=4 * 86_400_000))
-            if r is None:
+            if r is None or not math.isfinite(r) or r <= 0 or not math.isfinite(spend + a * r):
                 missing.append(f"{ccy}->{book_ccy}")
                 continue
             parts[ccy] = {"amount": round(a, 2), "rate": round(r, 6), "inBook": round(a * r, 2)}
             spend += a * r
         if missing:
-            with contextlib.suppress(Exception):
-                await self.journal.append("IbkrSyncSkipped", {"portfolioId": pid, "reason": "no live FX rate",
-                                                              "pairs": missing, "cashByCurrency": by_cur},
-                                          portfolio_id=pid)
-            log.warning("IBKR sync skipped: no live FX rate for %s", missing)
-            return None
+            return await self._sync_refused(paper, pid, "no live FX rate")
         # V1.3 (2026-10-05, review R1 M2): the account-summary cash is a cached subscription (IBKR: ~3 min) while
         # positions are real time - right after a BUY the summary still shows the pre-buy cash. Buys of this book
         # filled AFTER the summary's cash last changed are taken out of what is spendable until it moves.
         lag = await self._ibkr_unreflected_buys(pid, st.get("cashByCurrency") or {})
+        if not matching_account():
+            return await self._sync_refused(paper, pid, "account changed during sync")
+        if not math.isfinite(lag) or not math.isfinite(spend - lag):
+            return await self._sync_refused(paper, pid, "invalid unreflected debit")
         if lag > 0:
             spend = max(0.0, spend - lag)
         st = {**st, "spendable": spend, "bookCurrency": book_ccy, "converted": parts,
               **({"unreflectedBuys": round(lag, 2)} if lag > 0 else {})}
         await self.positions.sync_portfolio_state(pid, cash=spend, positions=st["positions"], source="ibkr")
         # W7.1: sale proceeds booked AFTER this instant are unsettled until the next sync reads IBKR's settled cash
-        self.ibkr_synced_at = dt.datetime.now(dt.timezone.utc)
-        self.ibkr_settled_known = st.get("settledCash") is not None
-        # what the Portfolios page shows for the IBKR book (2026-10-05): the account, when it was read, and the cash the
-        # account ACTUALLY holds per currency beside the book's converted spendable figure
-        self.ibkr_view = {"portfolioId": pid, "account": st.get("account"),
-                          "syncedAt": self.ibkr_synced_at.isoformat(), "bookCurrency": book_ccy,
-                          "cashByCurrency": {str(k).upper(): round(float(v or 0), 2)
-                                             for k, v in (st.get("cashByCurrency") or {}).items()
-                                             if str(k).upper() != "BASE"},
-                          "spendable": round(spend, 2)}
+        synced = dt.datetime.now(dt.timezone.utc)
+        view = {"portfolioId": pid, "account": st.get("account"), "syncedAt": synced.isoformat(),
+                "bookCurrency": book_ccy, "cashByCurrency": {str(k).upper(): round(float(v or 0), 2)
+                for k, v in (st.get("cashByCurrency") or {}).items() if str(k).upper() != "BASE"},
+                "spendable": round(spend, 2)}
+        settled = st.get("settledCash") is not None
+        if not matching_account():
+            return await self._sync_refused(paper, pid, "account changed during level-set")
+        self._gateway_snapshots[paper] = (synced, settled, view)
+        if pf["kind"] == "paper":
+            stops = getattr(broker, "observed_stops", None)
+            self._paper_observation = {
+                "portfolioId": pid, "syncedAt": synced.isoformat(),
+                "holdings": {p["symbol"]: float(p["qty"]) for p in st["positions"]},
+                "stops": stops(account) if stops else None,
+            }
+        if not paper:
+            self.ibkr_synced_at, self.ibkr_settled_known, self.ibkr_view = synced, settled, view
         key = (round(spend, 2), tuple(sorted((p["symbol"], p["qty"]) for p in st["positions"])))
-        if key != getattr(self, "_ibkr_last_sync", None):
-            self._ibkr_last_sync = key
+        if key != self._gateway_sync_keys.get(pid):
+            self._gateway_sync_keys[pid] = key
             await self.journal.append("IbkrAccountSynced", {
                 "portfolioId": pid, "account": st.get("account"), "cash": round(float(st["cash"]), 2),
                 "cashCurrency": cur, "settledCash": st.get("settledCash"), "spendable": round(spend, 2),
@@ -626,11 +798,10 @@ class Engine:
         from .models import Execution
         now = dt.datetime.now(dt.timezone.utc)
         fp = tuple(sorted((str(k).upper(), round(float(v or 0), 2)) for k, v in (cash_by_currency or {}).items()))
-        if fp != getattr(self, "_ibkr_cash_fp", None) or getattr(self, "_ibkr_cash_changed_at", None) is None:
-            self._ibkr_cash_fp = fp
-            self._ibkr_cash_changed_at = now
+        prior, since = self._gateway_cash.get(pid, (None, None))
+        if fp != prior or since is None:
+            self._gateway_cash[pid] = (fp, now)
             return 0.0
-        since = self._ibkr_cash_changed_at
         sod = dt.datetime.now(ZoneInfo("America/New_York")).replace(hour=0, minute=0, second=0, microsecond=0)
         try:
             async with self.sf() as session:
@@ -664,13 +835,73 @@ class Engine:
         syms = {s.upper() for s in syms if s and len(s) <= 6 and "." not in s}
         return await self.market_events.refresh(symbols=sorted(syms)[:200])
 
-    async def _ibkr_sync_loop(self) -> None:
+    async def _ibkr_sync_loop(self, *, paper=False) -> None:
         while True:
             await asyncio.sleep(max(15, int(self.settings.get("ibkr.sync_seconds", 60) or 60)))
             try:
-                await self.sync_ibkr_account()
+                await self.sync_ibkr_account(paper=paper)
             except Exception:  # noqa: BLE001 - the next pass retries
                 log.exception("IBKR account sync failed")
+
+    def paper_observation(self, pid: str) -> dict | None:
+        """Return only a recent paper snapshot from this binding and boot."""
+        obs = self._paper_observation
+        stamp = self._gateway_snapshots.get(self._paired)
+        broker = self.paper_ibkr if self._paired else self.ibkr
+        binding = "ibkr.paper_portfolio_id" if self._paired else "ibkr.portfolio_id"
+        if (not obs or not stamp or not pid or pid != obs["portfolioId"] or self.settings.get(binding) != pid
+                or stamp[2]["portfolioId"] != pid or stamp[0].isoformat() != obs["syncedAt"]
+                or not broker or not broker.connected or not getattr(broker, "caught_up", False)
+                or getattr(broker, "account_kind", lambda: None)() != "paper"
+                or (self._paired and not broker.identity_ok())):
+            return None
+        age = (dt.datetime.now(dt.timezone.utc) - stamp[0]).total_seconds()
+        ttl = max(120, 2 * int(self.settings.get("ibkr.sync_seconds", 60)))
+        return obs if 0 <= age <= ttl else None
+
+    def current_paper_stops(self, pid: str) -> list[dict] | None:
+        """Recheck the session cache at handoff without exposing the adapter to a strategy."""
+        if not self._paired or self.paper_observation(pid) is None:
+            return None
+        return self.paper_ibkr.observed_stops(self.paper_ibkr.expected_account)
+
+    def matches_paper_execution(self, pid: str, proof: dict | None) -> bool:
+        """A strategy may only settle executions from the pinned paper session."""
+        if not proof or not self._paired or self.paper_observation(pid) is None:
+            return False
+        account = self.paper_ibkr.expected_account
+        return bool(account and account.startswith("DU") and proof.get("account") == account
+                    and proof.get("venue") == "ibkr")
+
+    def gateway_block(self, portfolio: dict) -> str | None:
+        """New entries only. Closing orders retain the venue's normal checks."""
+        if portfolio.get("kind") not in ("live", "paper") or portfolio.get("venue") == "snaptrade":
+            return None
+        if not self._paired:
+            if (self.config.broker == "ibkr" and portfolio.get("kind") == "paper"
+                    and self.settings.get("ibkr.portfolio_id") != portfolio.get("id")):
+                return "Paper portfolio is not bound to this gateway"
+            return None
+        from .brokers.sim import SimQuoteFeed
+        if self.config.quote_source == "sim" or isinstance(self.feed, SimQuoteFeed):
+            return "Broker entries require a real market data feed"
+        halt = self.trading_halted(portfolio["id"])
+        if halt:
+            return halt
+        paper = portfolio["kind"] == "paper"
+        binding = "ibkr.paper_portfolio_id" if paper else "ibkr.portfolio_id"
+        broker = self.executor_for(portfolio)
+        if not broker or not portfolio.get("id") or self.settings.get(binding) != portfolio.get("id"):
+            return "Account binding changed. Review the gateway configuration."
+        if not broker.connected or not broker.caught_up or not broker.identity_ok():
+            return "Gateway unavailable or identity unverified"
+        stamp = self._gateway_snapshots.get(paper)
+        if not stamp or stamp[2]["portfolioId"] != portfolio["id"]:
+            return "Waiting for account reconciliation"
+        age = (dt.datetime.now(dt.timezone.utc) - stamp[0]).total_seconds()
+        if age < 0 or age > max(120, 2 * int(self.settings.get("ibkr.sync_seconds", 60))):
+            return "Account sync is stale"
+        return None
 
     def executor_for(self, portfolio: dict | None):
         kind = (portfolio or {}).get("kind", "sim")
@@ -679,7 +910,10 @@ class Engine:
         if kind in ("paper", "live"):
             if (portfolio or {}).get("venue") == "snaptrade":
                 return self.snaptrade
-            return self.ibkr
+            broker = self.paper_ibkr if self._paired and kind == "paper" else self.ibkr
+            if self._paired and (broker is None or broker.bound_portfolio != portfolio.get("id")):
+                return None
+            return broker
         return None
 
     # ------------------------------------------------------------- kill switch
@@ -1069,6 +1303,9 @@ class Engine:
             "feed": feed_name,
             "feedConnected": bool(self.feed and self.feed.connected),
             "ibkrConnected": bool(self.ibkr and self.ibkr.connected),
+            "paperGateway": {"configured": self._paired,
+                             "connected": bool(self.paper_ibkr and self.paper_ibkr.connected),
+                             "syncedAt": self._gateway_snapshots[True][0].isoformat() if True in self._gateway_snapshots else None},
             "ibkr": getattr(self, "ibkr_view", None),
             "snaptradeConnected": bool(self.snaptrade and self.snaptrade.connected),
             "quoteSource": quote_source,

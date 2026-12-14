@@ -23,6 +23,36 @@ import { useWorkspace, workspaceOf } from "../lib/workspace";
 type Tab = "compose" | "tips" | "approvals" | "knowledge" | "sources" | "analyst" | "inbox";
 const TABS: Tab[] = ["tips", "approvals", "knowledge", "compose", "analyst", "inbox", "sources"];
 
+function DeliveryStatus() {
+  const { data, error, loading, reload } = useAsync(api.tipDelivery, []);
+  useEffect(() => {
+    const id = window.setInterval(() => { if (!document.hidden) reload(); }, 60000);
+    return () => window.clearInterval(id);
+  }, [reload]);
+  const state = error ? "unknown" : data?.state;
+  const delayed = state === "delayed";
+  const label = delayed ? "Delayed" : state === "live" ? "Connected" : state === "stalled" ? "Stalled"
+    : loading && !data ? "Checking" : "Status unknown";
+  const gw = error ? undefined : data?.gateway;
+  const notes = error ? ["The latest delivery check failed."] : [...(data?.reasons ?? []), ...(data?.warnings ?? [])];
+  return (
+    <section className="delivery-strip mb" aria-label="Discord delivery">
+      <div className="delivery-line">
+        <strong>Discord</strong>
+        <span className={`status-pill ${delayed ? "warn" : state === "live" ? "ok" : state === "stalled" ? "bad" : "dim"}`} role="status">{label}</span>
+        {gw?.frameAgeS != null && <span>Last frame {Math.max(0, Math.round(gw.frameAgeS))}s before check</span>}
+        {gw?.lastMessageAt && <span>Last message {fmtDateTime(gw.lastMessageAt)}</span>}
+        {gw?.ledger?.pending != null && <span>{gw.ledger.pending} pending</span>}
+        <button className="chip-btn" type="button" onClick={reload} disabled={loading}>Check delivery</button>
+      </div>
+      {notes.length > 0 && <details open={delayed || state === "stalled"}>
+        <summary>{delayed || state === "stalled" ? "Delivery needs attention" : data?.warnings?.length ? "Delivery warnings" : "Delivery details"}</summary>
+        {notes.map((note, i) => <div key={i}>{note}</div>)}
+      </details>}
+    </section>
+  );
+}
+
 export function InboxPage() {
   const pageTab = useStore((s) => s.pageTab);
   const setPageTab = useStore((s) => s.setPageTab);
@@ -62,6 +92,8 @@ export function InboxPage() {
           </button>
         </div>
       </div>
+
+      {(tab === "tips" || tab === "inbox") && <DeliveryStatus />}
 
       {/* pending approvals live in their OWN tab (user, 2026-08-29) — elsewhere
           only a one-line pointer, never the full pile */}
