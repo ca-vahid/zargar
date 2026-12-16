@@ -30,6 +30,8 @@ async def test_one_permission_never_replays_or_survives_revocation(engine, monke
     pid = await _book(engine, "live")
     today = dt.datetime(2026, 12, 14, 7, tzinfo=ET)
     monkeypatch.setattr(permit, "now", lambda: today)
+    # The draft and permission must observe the same simulated ET date, even after that date passes.
+    monkeypatch.setattr("zargar.execution.standing.today_et", lambda now=None: (now or today).date().isoformat())
     with pytest.raises(ValueError):
         await permit.authorize(pid, "claude", 20, 2, PHRASE)
     monkeypatch.setattr(engine, "_paired", True)

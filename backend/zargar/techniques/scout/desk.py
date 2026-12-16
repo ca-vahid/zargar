@@ -38,6 +38,7 @@ from . import analyst as an
 from . import books as bk
 from . import entry as er
 from .form4 import ET
+from .selection import CONTROL, DISCOVERY, PAPER_SOURCE, SIM_ONLY, WORKING
 from .gates import overall
 from .screens import S1_KIND, S1_UNCLASSIFIED_KIND, S2_KIND, add_sessions
 
@@ -46,7 +47,7 @@ PAPER_LANE = "paper"          # PLAN 9.10: entries on the configured paper book 
 log = logging.getLogger("zargar.scout.desk")
 TECHNIQUE_ID = "scout"
 RANDOM_KIND = "random"
-AGENT_KINDS = ("agent_pick", "agent_random", "agent_screen")      # agent.py (PLAN section 9)
+AGENT_KINDS = ("agent_pick", "agent_random", "agent_screen", PAPER_SOURCE, *DISCOVERY.values())      # agent.py (PLAN section 9)
 _TERMINAL = ("FILLED", "REJECTED", "REJECTED_RISK", "CANCELLED", "EXPIRED", "ERROR")
 
 
@@ -483,11 +484,14 @@ class ScoutDesk:
         async with self.engine.sf() as s:
             rows = (await s.execute(select(ScoutEntry).where(
                 ScoutEntry.status == "pending", ScoutEntry.entry_date <= today))).scalars().all()
-        groups: dict[str, list[ScoutEntry]] = {}
-        for e in rows:
-            groups.setdefault(e.candidate_id, []).append(e)
+        # Route paper checks in plan order, separate from the simulator even when
+        # both track one idea. A shadow retry or spread decision cannot decide a paper entry.
+        groups: dict[tuple[str, bool], list[ScoutEntry]] = {}
+        for e in sorted(rows, key=lambda x: (x.book != PAPER_LANE, x.entry_date,
+                                             (x.config or {}).get("rank") or 0, x.created_at, x.id)):
+            groups.setdefault((e.candidate_id, e.book == PAPER_LANE), []).append(e)
         out = {"at": now.isoformat(), "candidates": len(groups), "entered": 0, "skipped": 0, "retry": 0, "unfilled": 0}
-        for cid, es in groups.items():
+        for (cid, is_paper), es in groups.items():
             ticker = es[0].ticker
             if any(e.book == bk.RANDOM for e in es):
                 # a twin drawn under an older baseline method never enters (the random book holds ONE method)
@@ -559,10 +563,12 @@ class ScoutDesk:
                 code = er.reason_code(why)
                 for e in es:
                     await self._finish(e.id, status="skipped", reason=why, code=code, spread=sp)
-                await self._spread_gate(cid, sp, why)
+                if not is_paper:
+                    await self._spread_gate(cid, sp, why)
                 out["skipped"] += len(es)
                 continue
-            await self._spread_gate(cid, sp, why)
+            if not is_paper:
+                await self._spread_gate(cid, sp, why)
             results = await asyncio.gather(*[self._enter(e.id, q, sp, now) for e in es], return_exceptions=True)
             for r in results:
                 if isinstance(r, Exception):
@@ -700,7 +706,18 @@ class ScoutDesk:
         if plan and waited and plan.get("horizon"):
             # a limit filled on a later session keeps the plan's END date (its horizon was cut before earnings)
             plan = {**plan, "horizon": max(1, int(plan["horizon"]) - waited)}
-        paper = bool(cfg.get("paper"))
+        paper = lane == PAPER_LANE
+        if (cfg.get("paper") is True) != paper:
+            return await self._finish(eid, status="skipped", code="refused", reason="Inconsistent paper book")
+        if cfg.get("study") == "separate-v1" and not (lane in SIM_ONLY or (paper and cfg.get("source") == PAPER_SOURCE)):
+            return await self._finish(eid, status="skipped", code="refused", reason="Research route mismatch")
+        if lane in SIM_ONLY or cfg.get("source") == PAPER_SOURCE:
+            async with self.engine.sf() as session:
+                expected = PAPER_SOURCE if lane == CONTROL or paper else lane
+                candidate = await session.get(ScoutCandidate, cid)
+                if (candidate is None or candidate.kind != expected or candidate.ticker != ticker
+                        or not plan or cfg.get("study") != "separate-v1" or (lane in SIM_ONLY and cfg.get("paperBinding"))):
+                    return await self._finish(eid, status="skipped", code="refused", reason="Unverified research book")
         protected = {}
         if paper:
             # PLAN 9.10 (user decision 2026-10-27): the ONE configured paper book - never a live book, never another
@@ -710,6 +727,19 @@ class ScoutDesk:
             if not bool(self.s("paper_enabled", False)) or not book or book.get("kind") != "paper":
                 return await self._finish(eid, status="skipped", code="refused",
                                           reason="refused: the paper route is off or the book is not a paper book")
+            if cfg.get("source") == PAPER_SOURCE:
+                if self.s("paper_selection", "mirror") != "independent" or pid != cfg.get("paperBinding"):
+                    return await self._finish(eid, status="skipped", code="refused",
+                                              reason="Paper selection mode or binding changed")
+                async with self.engine.sf() as s:
+                    buying = await s.scalar(select(Order.id).where(
+                        Order.portfolio_id == pid, Order.symbol == ticker, Order.side == "BUY",
+                        Order.status.in_(WORKING)).limit(1))
+                observed = self.engine.paper_observation(pid) or {}
+                if (buying or self.engine.positions.position_qty(pid, ticker)
+                        or (observed.get("holdings") or {}).get(ticker)):
+                    return await self._finish(eid, status="skipped", code="size",
+                                              reason=f"size: the paper book already holds or is buying {ticker}")
             async with self.engine.sf() as s:
                 unresolved = await self._paper_unresolved(s, protected=protected)
                 held = (await s.execute(select(func.count()).select_from(ScoutEntry).where(
@@ -731,6 +761,13 @@ class ScoutDesk:
         else:
             book = await bk.ensure_book(self.engine, lane, starting_cash=float(cfg.get("bookCash") or 100_000.0))
             pid = book["id"]
+            if lane in SIM_ONLY:
+                async with self.engine.sf() as s:
+                    other = await s.scalar(select(ScoutEntry.id).where(
+                        ScoutEntry.book == lane, ScoutEntry.ticker == ticker, ScoutEntry.id != eid,
+                        ScoutEntry.status.in_(("entered", "ordering"))).limit(1))
+                if other or self.engine.positions.position_qty(pid, ticker):
+                    return await self._finish(eid, status="skipped", code="size", reason="Already held in this study")
         await self._update_entry(eid, portfolio_id=pid)
         if not paper and (book.get("kind") != "shadow" or self.engine.executor_for(book) is not self.engine.sim_executor):
             return await self._finish(eid, status="skipped", reason="refused: not a simulated research book", code="refused")
@@ -746,6 +783,10 @@ class ScoutDesk:
         if plan:
             if (plan.get("entry") or {}).get("kind") == "limit" and plan["entry"].get("limit"):
                 limit = min(limit, round(float(plan["entry"]["limit"]), 2))
+            if cfg.get("study") == "separate-v1" and not (
+                    0 < float(plan["stop"]) < ask <= limit < float(plan["targets"][0])):
+                return await self._finish(eid, status="skipped", code="invalid_geometry",
+                                          reason="Entry outside the original stop and first target")
             eq = await self.engine.positions.equity(pid)
             cash = float(book.get("cash") or 0)
             if paper:
@@ -1075,7 +1116,7 @@ class ScoutDesk:
                     reasons["unfilled"] += 1
                 else:
                     reasons["other"] += 1
-            source = (r.config or {}).get("mirrorOf") or "unknown"
+            source = (r.config or {}).get("source") or (r.config or {}).get("mirrorOf") or "unknown"
             bucket = sources.setdefault(source, {"plans": 0, "filled": 0})
             bucket["plans"] += 1
             bucket["filled"] += int(r.status in ("closed", "entered"))
@@ -1106,6 +1147,7 @@ class ScoutDesk:
                  if p.get("kind") == "shadow" and p.get("book") == bk.BOOK_TAG}
         out = []
         lanes = list(bk.all_lanes())
+        lanes.extend(b for b in SIM_ONLY if any(r.book == b for r in rows))
         if any(r.book == PAPER_LANE for r in rows):
             lanes.append(PAPER_LANE)                    # PLAN 9.10: the paper-account mirror of the agent picks
             books[PAPER_LANE] = {"id": str(self.s("paper_portfolio_id", "") or "") or None}
@@ -1125,7 +1167,7 @@ class ScoutDesk:
                 open_rows.append({**entry_dict(r), "mark": m, "openNetPnl": None if u is None else round(u, 2)})
             wins = sum(1 for r in closed if float(r.net_pnl or 0) > 0)
             incomplete = bool(disputed) or (lane == PAPER_LANE and any(t["mark"] is None for t in open_rows))
-            out.append({"lane": lane, "label": "Paper account (agent + screen picks)" if lane == PAPER_LANE
+            out.append({"lane": lane, "label": "Paper account (Scout)" if lane == PAPER_LANE
                         else bk.lane_label(lane), "portfolioId": (books.get(lane) or {}).get("id"),
                         "entries": len(mine), "open": len(open_), "closed": len(closed),
                         "skipped": sum(1 for r in mine if r.status in ("skipped", "unfilled")),

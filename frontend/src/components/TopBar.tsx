@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useDisplayCurrency, useToDisplay } from "../lib/displayCurrency";
 import { api } from "../lib/api";
 import { fmtCcy } from "../lib/format";
+import { staleBrokerages } from "../lib/brokerage";
 import { netWorthByCurrency, useStore } from "../store";
 import { ConfirmDialog, PromptDialog } from "./Modal";
 import { SymbolSearch, type SymbolHit } from "./SymbolSearch";
@@ -52,6 +53,7 @@ export function TopBar() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [changelog, setChangelog] = useState(false);
 
+  const stale = staleBrokerages(brokerages);
   // real money is the headline; practice is its own clearly-labeled chip
   const realTotals = useMemo(
     () => netWorthByCurrency(portfolios, brokerages).filter((t) => t.brokerage > 0),
@@ -303,8 +305,8 @@ export function TopBar() {
       <div className="spacer" />
       {mode === "live" && (realTotals.length > 0 || realOne != null) && (
         <button className="equity-chip equity-chip--real" onClick={() => setPage("dashboard")}
-          title="Real money across every real account, in your display currency (IBKR paper excluded) — click for the Dashboard">
-          <span className="equity-chip-lbl">Real money</span>
+          title={stale.length ? "Includes saved figures for " + stale.join(", ") : "Real money across all live accounts in your display currency. Open Dashboard."}>
+          <span className="equity-chip-lbl">{stale.length ? "Real · cached" : "Real money"}</span>
           <span className="equity-chip-num">
             {realOne != null ? fmtCcy(realOne, dispCcy)
               : realTotals.map((t) => fmtCcy(t.brokerage, t.currency)).join("  ·  ")}

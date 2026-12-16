@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import defaultdict
+from collections.abc import Callable
 import datetime as dt
 from zoneinfo import ZoneInfo
 
@@ -66,6 +67,10 @@ def _decimate(points: list[list], budget: int) -> list[list]:
     return [p for i, p in enumerate(points) if i in keep]
 
 
+class StalePortfolioSnapshot(Exception):
+    """The book or broker binding changed while the venue was being read."""
+
+
 class PositionKeeper:
     def __init__(
         self,
@@ -80,6 +85,7 @@ class PositionKeeper:
         self._quotes = quotes
         self.fx = FxService(quotes)
         self.write_locks = defaultdict(asyncio.Lock)  # serialize fills and broker sync per book
+        self._revisions: dict[str, int] = {}
         self._portfolios: dict[str, dict] = {}
         self._positions: dict[tuple[str, str, str], dict] = {}
         self._day_start_equity: dict[tuple[str, str], float] = {}  # (pid, ET date) -> equity
@@ -380,15 +386,14 @@ class PositionKeeper:
                     tzinfo=dt.timezone.utc)) > cut]
             shifted = float(row.equity) + sum(
                 float((e.payload or {}).get("delta") or 0.0) for e in shifts)
-            self._day_start_equity[key] = shifted
-            return shifted or None
+            # A concurrent sync may have resolved and shifted this anchor during the read.
+            return self._day_start_equity.setdefault(key, shifted) or None
         # a book with no samples at all: anchor on live equity once prices are
         # real, exactly as the old path did — but never on avgCost fallbacks
         if not self._quotes_ready(pid):
             return None
         eq = await self.equity(pid)
-        self._day_start_equity[key] = eq
-        return eq or None
+        return self._day_start_equity.setdefault(key, eq) or None
 
     async def daily_loss_pct(self, pid: str) -> float | None:
         """Percent change of equity vs this ET day's opening equity."""
@@ -467,6 +472,7 @@ class PositionKeeper:
         key, pos, cash, _ = change
         self._positions[key] = pos
         self._portfolios[key[0]]["cash"] = cash
+        self._revisions[key[0]] = self.revision(key[0]) + 1
         return publish_committed(self.publish_fill, change) or dict(pos)
 
     def publish_fill(self, change):
@@ -478,136 +484,127 @@ class PositionKeeper:
                           {"portfolioId": key[0], "cash": round(cash, 2), "ts": now_ms()})
         return enriched
 
+    def revision(self, pid: str) -> int:
+        """Sample before requesting venue data. A newer committed write makes that response stale."""
+        return self._revisions.get(pid, 0)
+
     async def sync_portfolio_state(self, pid: str, *, cash: float, positions: list[dict],
-                                   source: str = "snaptrade") -> dict:
+                                   source: str = "snaptrade", expected_revision: int | None = None,
+                                   binding_ok: Callable[[], bool] | None = None) -> dict:
         async with self.write_locks[pid]:
-            return await self._sync_locked(pid, cash=cash, positions=positions, source=source)
+            if expected_revision is not None and self.revision(pid) != expected_revision:
+                raise StalePortfolioSnapshot
+            return await self._sync_locked(pid, cash=float(cash), positions=positions, source=source,
+                                           binding_ok=binding_ok)
 
-    async def _sync_locked(self, pid, *, cash, positions, source):
-        """Authoritative broker-state overwrite (used by brokerage sync).
-
-        Preserves accumulated realizedPnl on surviving keys, zeroes symbols the
-        broker no longer reports, and adjusts the day-start-equity memo so a
-        sync delta never shows up as intraday P&L.
-        """
+    async def _sync_locked(self, pid, *, cash, positions, source, binding_ok=None):
+        """Stage one book and its audit records together. Readers see only committed state."""
         pf = self._portfolios.get(pid)
         if pf is None:
             return {}
-        # Resolve the day anchor while the book still looks the way it did
-        # BEFORE this level-set. Resolving it afterwards anchors on the new
-        # equity and the shift below then counts the same delta twice — a book
-        # going 0 -> 10,000 read as -50% and tripped the daily-loss halt.
         await self.day_start_equity(pid)
-        incoming = {(p["symbol"].upper(), p.get("secType", "STK")): p for p in positions}
-        changes: list[dict] = []
-
-        for (ppid, sym, st), pos in list(self._positions.items()):
-            if ppid != pid:
-                continue
-            new = incoming.pop((sym, st), None)
+        # Other books keep filling during DB waits. Never iterate the shared mapping
+        # across an await or mutate its nested records while the commit is pending.
+        staged = {key: pos.copy() for key, pos in self._positions.items() if key[0] == pid}
+        incoming = {(pid, p["symbol"].upper(), p.get("secType", "STK")): p for p in positions}
+        changes = []
+        for key, pos in staged.items():
+            _, sym, st = key
+            new = incoming.pop(key, None)
             new_qty = float(new["qty"]) if new else 0.0
             new_avg = float(new["avgCost"]) if new else 0.0
             if abs(pos["qty"] - new_qty) > 1e-9 or abs(pos["avgCost"] - new_avg) > 1e-6:
                 changes.append({"symbol": sym, "secType": st,
                                 "qtyBefore": pos["qty"], "qtyAfter": new_qty})
-                pos["qty"], pos["avgCost"] = new_qty, new_avg  # realizedPnl preserved
+                pos["qty"], pos["avgCost"] = new_qty, new_avg
             if new and new.get("currency"):
                 pos["currency"] = str(new["currency"]).upper()
             if new and new.get("price"):
-                pos["mark"] = float(new["price"])   # broker's own mark — the no-quote fallback
-        for (sym, st), new in incoming.items():
-            self._positions[(pid, sym, st)] = {
-                "portfolioId": pid, "symbol": sym, "secType": st,
-                "qty": float(new["qty"]), "avgCost": float(new["avgCost"]),
-                "realizedPnl": 0.0,
+                pos["mark"] = float(new["price"])
+        for key, new in incoming.items():
+            _, sym, st = key
+            staged[key] = {
+                "portfolioId": pid, "symbol": sym, "secType": st, "qty": float(new["qty"]),
+                "avgCost": float(new["avgCost"]), "realizedPnl": 0.0,
                 "currency": str(new.get("currency") or currency_for_symbol(sym)).upper(),
                 **({"mark": float(new["price"])} if new.get("price") else {}),
             }
-            changes.append({"symbol": sym, "secType": st,
-                            "qtyBefore": 0.0, "qtyAfter": float(new["qty"])})
+            changes.append({"symbol": sym, "secType": st, "qtyBefore": 0.0, "qtyAfter": float(new["qty"])})
 
-        cash_before = pf["cash"]
-        pf["cash"] = float(cash)
-
-        async with self._sf() as session:
-            for (ppid, sym, st), pos in self._positions.items():
-                if ppid != pid:
-                    continue
-                row = (await session.execute(
-                    select(Position).where(
-                        Position.portfolio_id == pid,
-                        Position.symbol == sym,
-                        Position.sec_type == st,
-                    ))).scalar_one_or_none()
-                if row is None:
-                    row = Position(portfolio_id=pid, symbol=sym, sec_type=st)
-                    session.add(row)
-                row.qty = pos["qty"]
-                row.avg_cost = pos["avgCost"]
-                row.realized_pnl = pos["realizedPnl"]
-            pf_row = await session.get(Portfolio, pid)
-            if pf_row is not None:
-                pf_row.cash = pf["cash"]
-            await session.commit()
-
-        # A broker sync is a level-set, not trading P&L — shift the day anchor
-        # by what the sync actually LEVEL-SET: cash that moved, and holdings
-        # that appeared or vanished, valued at the book's own mark. Never by
-        # "equity after minus equity before": that difference also carries a
-        # currency correction, a broker mark replacing a fallback, or a tick
-        # that landed between the two reads, and 95 syncs of it manufactured
-        # +1,560 of anchor on a C$4,000 book (2026-09-15, WS Personal).
+        # Only value the quantities that moved. A remark or currency correction
+        # alone must never shift the day anchor. A vanished lot retains its old
+        # valuation fallback here, even though its new average cost is zero.
         base = str(pf.get("baseCurrency") or "USD").upper()
         holdings_delta = 0.0
         for change in changes:
-            dq = float(change["qtyAfter"]) - float(change["qtyBefore"])
-            pos = self._positions.get((pid, change["symbol"], change["secType"]))
-            if abs(dq) < 1e-9 or pos is None:
+            dq = change["qtyAfter"] - change["qtyBefore"]
+            if abs(dq) < 1e-9:
                 continue
-            holdings_delta += self.fx.convert(
-                dq * self._mark(pos) * _mult(change["secType"]), self._pos_currency(pos), base)
-        cash_delta = pf["cash"] - cash_before
+            key = (pid, change["symbol"], change["secType"])
+            pos = self._positions[key] if change["qtyAfter"] == 0 and key in self._positions else staged[key]
+            holdings_delta += self.fx.convert(dq * self._mark(pos) * _mult(key[2]), self._pos_currency(pos), base)
+        cash_delta = cash - pf["cash"]
         shift = cash_delta + holdings_delta
         today = dt.datetime.now(tz=ET).date().isoformat()
         day_key = (pid, today)
-        if abs(shift) >= 0.005:
-            if day_key in self._day_start_equity:
-                self._day_start_equity[day_key] += shift
-            await self._journal.append(
-                ev.DAY_ANCHOR_SHIFTED,
-                {"day": today, "delta": round(shift, 2), "cashDelta": round(cash_delta, 2),
-                 "holdingsDelta": round(holdings_delta, 2), "source": source},
-                aggregate_type="portfolio", aggregate_id=pid, portfolio_id=pid)
+        diff = {"source": source, "cashBefore": round(pf["cash"], 2), "cashAfter": round(cash, 2),
+                "positionsChanged": changes}
+        events = []
+        async with self._sf() as session:
+            # Same lock order as stage_fill. Query this book once, regardless of lot count.
+            pf_row = await session.get(Portfolio, pid, with_for_update=True)
+            if pf_row is None:
+                raise ValueError("Broker sync has no persisted portfolio")
+            rows = (await session.execute(select(Position).where(
+                Position.portfolio_id == pid).with_for_update())).scalars()
+            held = {(row.symbol, row.sec_type): row for row in rows}
+            for (_, sym, st), pos in staged.items():
+                row = held.get((sym, st))
+                if row is None:
+                    row = Position(portfolio_id=pid, symbol=sym, sec_type=st)
+                    session.add(row)
+                row.qty, row.avg_cost, row.realized_pnl = pos["qty"], pos["avgCost"], pos["realizedPnl"]
+            pf_row.cash = cash
+            if abs(shift) >= 0.005:
+                events.append(self._journal.stage(session, ev.DAY_ANCHOR_SHIFTED, {
+                    "day": today, "delta": round(shift, 2), "cashDelta": round(cash_delta, 2),
+                    "holdingsDelta": round(holdings_delta, 2), "source": source},
+                    aggregate_type="portfolio", aggregate_id=pid, portfolio_id=pid))
+            if changes or abs(cash_delta) > 0.005:
+                events.append(self._journal.stage(session, ev.BROKER_SYNC, diff, aggregate_type="portfolio",
+                                                  aggregate_id=pid, portfolio_id=pid))
+            for change in changes:
+                events.append(self._journal.stage(session, ev.POSITION_RECONCILED, change,
+                                                  aggregate_type="position",
+                                                  aggregate_id=f"{pid}:{change['symbol']}", portfolio_id=pid))
+            if binding_ok is not None and not binding_ok():
+                raise StalePortfolioSnapshot
+            await session.commit()
+            # No await between the successful commit and installing all three projections.
+            self._positions.update(staged)
+            pf["cash"] = cash
+            if abs(shift) >= 0.005 and day_key in self._day_start_equity:
+                self._day_start_equity[day_key] += round(shift, 2)
+            self._revisions[pid] = self.revision(pid) + 1
 
-        diff = {
-            "source": source,
-            "cashBefore": round(cash_before, 2),
-            "cashAfter": round(pf["cash"], 2),
-            "positionsChanged": changes,
-        }
-        # Quiet cycles (no cash delta, no position change) are not decisions —
-        # journaling them every sync would drown the audit trail.
-        if changes or abs(pf["cash"] - cash_before) > 0.005:
-            await self._journal.append(
-                ev.BROKER_SYNC, diff, aggregate_type="portfolio",
-                aggregate_id=pid, portfolio_id=pid)
+        for event in events:
+            publish_committed(self._journal.publish, event)
         for change in changes:
-            pos = self._positions.get((pid, change["symbol"], change["secType"]))
-            if pos is not None:
-                await self._journal.append(
-                    ev.POSITION_RECONCILED, change,
-                    aggregate_type="position",
-                    aggregate_id=f"{pid}:{change['symbol']}", portfolio_id=pid)
-                self._bus.publish(topics.POSITIONS, self._enrich(pos))
-        self._bus.publish(topics.PORTFOLIO, {
-            "portfolioId": pid, "cash": round(pf["cash"], 2), "ts": now_ms()})
+            pos = staged[pid, change["symbol"], change["secType"]]
+            enriched = publish_committed(self._enrich, pos)
+            if enriched is not None:
+                publish_committed(self._bus.publish, topics.POSITIONS, enriched)
+        publish_committed(self._bus.publish, topics.PORTFOLIO, {
+            "portfolioId": pid, "cash": round(cash, 2), "ts": now_ms()})
         return diff
 
     async def snapshot_equity(self) -> list[dict]:
         """Persist an equity point per portfolio (called periodically by the engine)."""
         out = []
         async with self._sf() as session:
-            for pid in self._portfolios:
+            for pid in tuple(self._portfolios):
+                if pid not in self._portfolios:
+                    continue
                 eq = await self.equity(pid)
                 cash = self._portfolios[pid]["cash"]
                 session.add(EquityPoint(portfolio_id=pid, ts=now_ms(), equity=eq, cash=cash))

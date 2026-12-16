@@ -3254,3 +3254,54 @@ The incident replay fixture stays local. Use synthetic values for tests. The rea
   latch in place of the generic pre-send repeat timer. A failed delivery is retryable on a
   later refused sync. Provider acceptance cannot establish that a person saw a notification.
   Regressions are in test_review081.py and test_tips_w1_gateway.py.
+
+### 2026-12-14 · Independent Scout reviews · 0.9.83 candidate
+
+* A separate opt-in research job reviews pending paper mirrors before entry. It grants no
+  authority, emits no order, changes no plan, and cannot influence the ordinary baseline.
+  Each model can read only its shortlist and its own evidence. Live data and Discord
+  messages do not enter those prompts.
+* Claim one session per model before paid work. Fixed local budgets, dated source checks,
+  and a terminal event recorded with the outcome bound the study. Missing or unverified
+  evidence cannot count as a profitable pass. Only matched shadow results enter the comparison.
+  See [Scout Lab](techniques/scout/LAB.md) and test_scout_independent.py.
+
+### 2026-12-15 · Broker sync and research interruptions · 0.9.83 candidate
+
+* Capture the portfolio revision before reading a broker. Reject a snapshot if a fill
+  committed to the same book before its writer lock was acquired. Another book must
+  remain free to make progress. Copy only the affected book before any database wait.
+  Stage cash, positions, day-anchor change and reconciliation records in one transaction.
+  Publish the committed view together. Failed publication does not undo the transaction.
+* A failed execution lookup does not count as zero debit or as proof that a fill has
+  been delivered. Invalidate that Gateway's admission snapshot. A callback failure
+  schedules execution reconciliation through the existing retry loop. A missing
+  execution in a later response is not an acknowledgement. Never resubmit a purchase.
+  Unconfirmed delivery IDs are process-local. After a restart, check venue and journal
+  history if an acknowledgement was outstanding. Treat missing, malformed or duplicate
+  stock positions as an invalid observation. A verified empty list remains meaningful.
+* A disabled or missing SnapTrade authorization cannot supply current account state.
+  Retain known quantities and cash locally and distinguish cached balances from a
+  successful account sync. Report disconnect and recovery transitions per connection
+  and process. A refreshed provider list alone does not imply a new balance. Only a
+  complete currency wallet list is a cash observation. Account equity includes
+  securities and cannot stand in for cash. See [SnapTrade account data](https://docs.snaptrade.com/docs/account-data)
+  and [sync freshness](https://docs.snaptrade.com/docs/syncing).
+* See test_portfolio_sync_isolation.py, test_ibkr_sync_recovery.py, test_snaptrade_freshness.py
+  and test_scout_research_limits.py for the isolated reproductions.
+
+### 2026-12-15 · Separate paper selection and model discovery · 0.9.83
+
+* With `paper_selection=independent`, the 07:25 Eastern job ranks completed charts before
+  checking the bound paper account's own positions, pending plans and working buys.
+  No simulated holding or model verdict can remove a paper candidate. Agent runs cannot
+  mirror new ideas into paper in this mode. Existing trades retain their original handling.
+  Check the binding again at entry. All paper limits and reconciliation rules still apply.
+* Each paper plan has a corresponding simulated control. It uses a separate entry decision,
+  book and order, even when it shares a candidate ID. The discovery and control books must
+  resolve to a shadow portfolio and the simulator. No live grant is created or modified.
+* With `discovery_enabled` and independent research active, each model nominates up to two
+  names before it sees any paper selection. Discovery shares the review budget, deadline
+  and daily claim. Persist separate evidence and outcomes. Only supported takes may create
+  new model-specific simulation plans. No order, cash or trading authority crosses books.
+  See [Scout Lab](techniques/scout/LAB.md) and test_scout_discovery.py.

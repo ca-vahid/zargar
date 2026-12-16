@@ -427,3 +427,18 @@ Drawdown measures the largest decline in the closed-trade series, in dollars. So
 plans, not orders. An unverified lot withholds the estimated total but does not erase verified closed
 trades. The simulated scorecard filters both comparison groups by entry date against the configured
 sample start. Journal → Retired techniques shows stored records without starting old jobs.
+
+### 9.15 Independent paper and discovery · 2026-12-15
+
+The user selected a dedicated IBKR paper screen and separate experiments for Claude and GPT.
+The paper screen uses completed daily bars, existing screen scoring and the account's own
+exclusions. It freezes up to three eligible ten-session plans at 07:25 Eastern. Available slots
+and cash are checked again at entry. Existing positions and standing orders keep their original
+management. Reverting to mirror mode affects future planning. A dedicated paper plan is refused
+if its account or selection mode changes before submission.
+
+The 08:15 Eastern review can run with no paper candidates when discovery is enabled. Each model
+receives public indicators in alphabetical order and can suggest other symbols. The Lab records
+the question, eligibility result, evidence, decision and simulated outcome for each model.
+Keep discovery results separate from matched paper-control results and actual broker fills.
+See [Scout Lab](LAB.md) for the study design, cost and evidence limits.

@@ -66,6 +66,7 @@ export interface BrokerageAccount {
   brokerSyncedAt?: string | null; // vintage of brokerTotal (their overnight sync)
   mismatch?: { computedEquity: number; brokerTotal: number; pct: number } | null;
   syncedAt: string | null;
+  stale?: boolean;
   positions: BrokeragePosition[];
 }
 
@@ -961,7 +962,7 @@ export interface ScoutAgentView {
   readOnlyPreview?: boolean;
   paper?: {lane: ScoutLane | null; routeWarning: string | null};
   limitEnd?: string;
-  alertsEnabled?: boolean; paired?: boolean; paperMode?: string; lastPaperSync?: string | null;
+  alertsEnabled?: boolean; paired?: boolean; paperMode?: string; paperSelection?: string; lastPaperSync?: string | null;
   permission?: {id: string; portfolioId: string; lane: string; cap: number; risk: number; expires: string; symbol: string | null; orderId: string | null} | null;
   runs: ScoutAgentRun[]; lanes: ScoutLane[]; enabled: boolean;
   lessons: { id: string; text: string; cases: string[]; status: string; effectiveFrom: string; retiredFrom: string | null; reviewDay: string }[];

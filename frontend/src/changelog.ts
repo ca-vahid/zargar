@@ -4,7 +4,7 @@
 // commit log); every release bumps APP_VERSION here AND in package.json,
 // backend/zargar/__init__.py and backend/pyproject.toml.
 
-export const APP_VERSION = "0.9.82";
+export const APP_VERSION = "0.9.83";
 
 export type ChangeTag = "major" | "new" | "improved" | "fixed" | "security";
 
@@ -17,6 +17,14 @@ export interface Release {
 }
 
 export const CHANGELOG: Release[] = [
+  {version:"0.9.83",date:"2026-12-15",title:"Independent paper selection and model discovery",items:[
+    {tag:"new",text:"Scout can rank stocks using paper holdings and orders alone. The simulator keeps its own list."},
+    {tag:"new",text:"Claude and GPT can each find and research two stocks beyond the screen. Track their simulated trades separately in Research lab."},
+    {tag:"fixed",text:"Account updates are isolated across books. A newer fill takes precedence over an older balance snapshot."},
+    {tag:"improved",text:"Disconnected brokerages now show saved balances. Settings lists the live and paper Gateways separately."},
+    {tag:"new",text:"Claude and GPT can independently investigate the same paper shortlist before entry. Enable this optional, paid simulation under Settings."},
+    {tag:"improved",text:"Inspect dated issuer disclosures and reporting, contrary evidence, and the result of keeping or passing on each simulated idea in Research lab."},
+  ]},
   {version:"0.9.82",date:"2026-12-13",title:"Scout Research Lab",items:[
     {tag:"new",text:"Replay Scout research, inspect eight evidence checks and explore how a different entry price changes the plan."},
     {tag:"improved",text:"Compare Claude, GPT, the screen and random picks with matched results, fill rates and separate broker paper outcomes."},

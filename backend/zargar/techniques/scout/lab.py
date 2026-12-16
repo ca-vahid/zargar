@@ -4,18 +4,23 @@ import datetime as dt
 from sqlalchemy import select, union
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ...models import ScoutAgentRun, ScoutCandidate
+from ...models import ScoutAgentRun, ScoutCandidate, ScoutEntry, ScoutResearchRun
 from . import lab_skills
 from .lab_metrics import comparison
+from .research_views import research_view
 
 
-async def report(session: AsyncSession, start: dt.date, end: dt.date, selected: dt.date | None) -> dict:
+async def report(session: AsyncSession, start: dt.date, end: dt.date, selected: dt.date | None, *,
+                 enabled: bool = False) -> dict:
     run, pick = ScoutAgentRun, ScoutCandidate
     lanes = ("claude", "gpt")
     lo, hi = start.isoformat(), end.isoformat()
     days = union(
         select(run.day.label("day")).where(run.lane.in_(lanes), run.day.between(lo, hi)),
         select(pick.signal_date.label("day")).where(pick.kind == "agent_screen", pick.signal_date.between(lo, hi)),
+        select(ScoutResearchRun.day.label("day")).where(ScoutResearchRun.day.between(lo, hi)),
+        select(ScoutEntry.entry_date.label("day")).where(ScoutEntry.book == "paper",
+                                                         ScoutEntry.entry_date.between(lo, hi)),
     ).subquery()
     available = list((await session.scalars(select(days.c.day).order_by(days.c.day.desc()))).all())
     # Keep screen-only dates selectable while making model activity easy to locate.
@@ -32,7 +37,8 @@ async def report(session: AsyncSession, start: dt.date, end: dt.date, selected: 
         research = replay(dt.date.fromisoformat(chosen), runs, picks)
     return {"day": chosen, "days": (end - start).days + 1, "start": lo, "end": hi, "sessions": available,
             "modelSessions": model_days,
-            "metrics": await comparison(session, lo, hi), "research": research}
+            "metrics": await comparison(session, lo, hi), "research": research,
+            "independent": await research_view(session, lo, hi, chosen, enabled)}
 
 
 def replay(day, runs, picks):

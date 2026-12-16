@@ -72,7 +72,7 @@ export function AgentTab() {
 }
 
 const sourceNames: Record<string, string> = {
-  agent_screen: "Screen", agent_claude: "Claude", agent_gpt: "GPT", unknown: "Unattributed",
+  paper_screen: "Independent paper screen", agent_screen: "Screen", agent_claude: "Claude", agent_gpt: "GPT", unknown: "Unattributed",
 };
 const skipNames: Record<string, string> = {
   capacity: "At capacity", limit: "Limit expired", reconciliation: "Awaiting reconciliation",
@@ -109,6 +109,7 @@ function PaperAccount({ v, onReload }: { v: ScoutAgentView; onReload: () => void
   return (
     <section className="panel mb scout-paper" aria-label="Scout broker paper account">
       <div className="panel-head">Broker paper account
+        {v.paperSelection === "independent" && <span className="status-pill ok">Paper ranks independently</span>}
         {v.paperMode && <span className="status-pill dim">{v.paired ? "Separate gateways" : "Single gateway"}</span>}
         <span style={{flex:1}} />
         <button type="button" className="chip-btn" onClick={onReload}>Refresh</button>

@@ -15,7 +15,7 @@ import { SymIcon } from "../components/SymIcon";
 import type { BrokerageProvider, Portfolio } from "../types";
 import { BrokerIcon } from "../components/BrokerIcon";
 import { IconRefresh } from "../components/icons";
-import { cashText, providerTotal } from "../lib/brokerage";
+import { cashText, providerTotal, staleBrokerages } from "../lib/brokerage";
 import { AsyncSection, EmptyState, StatusPill } from "../components/ui";
 import { WatchRow } from "../components/WatchRow";
 
@@ -786,16 +786,21 @@ function EquityHero() {
   const refresh = async () => {
     setRefreshing(true);
     try {
-      applyBrokerages(await api.refreshBrokerages());
-      toast("success", "Brokerage data refreshed");
+      const updated = await api.refreshBrokerages();
+      applyBrokerages(updated);
+      const cached = staleBrokerages(updated);
+      if (cached.length) toast("info", "Refresh incomplete. Check " + cached.join(", ") + ".");
+      else toast("success", "Brokerage data refreshed");
     } catch (e: any) { toast("error", e.message); }
     finally { setRefreshing(false); }
   };
 
+  const stale = staleBrokerages(brokerages);
+
   // accounts, as compact rows under the headline — one place, not two cards
   const accounts: { id: string; name: string; ccy: string; value: number; sub?: string }[] = live
     ? (brokerages?.providers ?? []).flatMap((p) => (p.accounts ?? []).map((a) => ({
-        id: a.portfolioId, name: a.name, ccy: a.currency, value: a.equity, sub: p.broker })))
+        id: a.portfolioId, name: a.name, ccy: a.currency, value: a.equity, sub: p.broker + (p.disabled || a.stale || !a.syncedAt ? " · saved" : "") })))
     : sims.map((p) => ({ id: p.id, name: p.name, ccy: p.baseCurrency ?? "USD",
         value: simLive[p.id] ?? p.equity ?? p.cash }));
   // an account holding nothing is a chip that says nothing — fold them into one
@@ -878,11 +883,16 @@ function EquityHero() {
           {live && broker && !broker.snaptradeConnected && (
             <span className="status-pill warn">brokerage link down</span>
           )}
+          {live && stale.length > 0 && (
+            <button className="link-btn" onClick={() => setPage("portfolios")}>
+              Saved balances · {stale.join(", ")}
+            </button>
+          )}
           {brokerages?.enabled && live && (
             <button className="link-btn dash-hero-sync" onClick={refresh} disabled={refreshing}
               title="Refresh brokerage balances now">
               {refreshing ? <span className="spinner" /> : <IconRefresh />}
-              {brokerages?.lastSyncAt ? `synced ${fmtTime(brokerages.lastSyncAt)}` : "refresh"}
+              {brokerages?.lastSyncAt ? `checked ${fmtTime(brokerages.lastSyncAt)}` : "refresh"}
             </button>
           )}
         </div>

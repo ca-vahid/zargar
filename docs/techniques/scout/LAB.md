@@ -83,3 +83,100 @@ using the installed headless Chrome channel. All browser fixtures are synthetic.
 To withdraw the Lab, remove its tab, read route and assessment capture together. Existing
 JSON records remain readable by the earlier app. Do not replay proposals or orders to
 regenerate Lab history. Physical Android verification is separate from mobile web coverage.
+
+## Independent reviews before entry · 0.9.83
+
+**Settings → Independent research** enables a separate paid study. The default is off.
+This requires enabled Scout agents and paper planning, working model credentials, configured model
+rates and an EDGAR contact. The daily estimated allowance starts at USD 2 total, split equally
+between the two reviewers. The control accepts USD 0–10. Zero prevents new paid reviews. The
+existing scanner, normal model runs, paper admissions, protections and live grants are unaffected.
+
+### Session sequence
+
+1. In **Settings**, choose independent paper selection to run the 07:25 Eastern paper screen.
+   It ranks completed charts and excludes the paper account's own positions, plans and active buys.
+   Up to three plans get separate paper and simulated control entries. The simulator cannot
+   reserve a stock for itself or use a paper slot. The older mirror mode remains available.
+2. At 08:15 Eastern, freeze today's pending plans and exclude carried, submitted or invalid
+   entries. With discovery on, each model first receives only public chart indicators. Each
+   can nominate zero to two names, including stocks outside Scout's universe. Require a recent
+   completed chart, minimum price and liquidity. Then give both models the same paper plans
+   plus each model's own verified ideas. An overlap requires only one assessment. A model can
+   run without a paper list. Flag ambiguous lists and lists above eight names per reviewer.
+   Keep internal IDs, holdings, broker credentials, Discord and later outcomes out of prompts.
+3. Each reviewer independently requests searches and then chooses follow-ups. If a ticker
+   lacks a search for issuer material or reporting, Scout requests that missing source type.
+   When a topical search lacks current evidence, try a broader search within the same limits.
+   If necessary open an available SEC document for that issuer. Reviewers cannot
+   browse arbitrary URLs. They have no trading tools.
+4. The last turn returns one assessment per name with a thesis, opposing evidence and a
+   condition that would change the assessment. Take keeps the existing simulated plan.
+   Pass keeps cash. Uncertain expresses missing support or a decision the reviewer cannot make.
+   Unsupported or ambiguous verdicts stay uncertain. The app stores matched quotes, source dates,
+   links, the search status, the run version, timing and estimated cost.
+5. Open **Scout → Research lab → Independent research**. Choose the same session and ticker to
+   view both reviews. A missing run stays missing. A partial or late review cannot be scored as
+   if it had been ready at decision time. Refreshing the page only reads recorded results.
+
+### Sources and reliability
+
+| Type | Coverage | Limit |
+| --- | --- | --- |
+| Issuer filings | SEC submissions and the selected filing | 120 days |
+| Announcements | 8-K and 6-K filings, preferring an attached EX-99 release | 45 days |
+| Reporting | Dated Google News search results from selected publishers | Seven days, headlines only |
+
+Issuer time is the SEC acceptance time and may be later than the announcement. The reader
+uses the filing header for near-cutoff ambiguity. Only source records available by the run
+cutoff can support an opinion. A non-uncertain assessment requires a verbatim excerpt from
+an opened issuer document plus one from separate reporting for the same ticker. The reader
+deduplicates URLs and repeated headlines. Matching a quote establishes textual support.
+It cannot prove the interpretation, the independence of reporting or that every event was covered.
+
+The provider adapters follow the [OpenAI function calling guide](https://developers.openai.com/api/docs/guides/function-calling)
+and [Anthropic tool definitions](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools).
+The original Scout model names and credentials are reused. Each reviewer has three model
+turns plus an optional first turn for discovery within the same daily allowance. Research runs have no automatic SDK retry. Only normalized ticker and
+topic terms reach the reporting search. Only SEC document references returned by the reader
+can be opened. An empty response, stale source, unavailable provider and invalid request are
+distinct. No commercial news subscription or full-article fetch is included.
+
+### Measuring the difference
+
+In independent mode the reference is the paper screen's simulated control. Old mirrored
+plans retain the original shadow reference and can reflect that simulator's holdings.
+The Lab reports model discoveries separately. An evidenced take can become a plan in that
+model's simulation only. An unsupported name, unavailable chart, duplicate holding or pass
+creates no new simulated position. Nominations, supported takes, fills and closed results
+have different denominators. A nomination alone has no measured return.
+
+Each model is compared with the corresponding original shadow book only. A valid match
+requires an unambiguous candidate, the original symbol and source, verified source evidence,
+a completed review before its simulated fill on the same US session and a closed trade with
+valid positive initial risk. The policy mean counts a pass as zero. The take-only mean is
+conditional. Unknown, late and unresolved results are shown separately. Counts and the number
+of days matter. No inference or permission follows from a difference in averages. Broker P&L,
+spare capacity, replacement trades, opportunity cost and model costs are outside this return
+calculation. Research cost is shown separately.
+
+### Operating limits
+
+The application creates the additive `scout_research_runs` table on ordinary startup.
+A unique session and lane claim precedes any model work. No second run spends the allowance
+on a retry. The estimate uses configured model rates, a byte-based input allowance and the
+maximum response. Missing prices or insufficient remaining budget stop new calls. An unknown
+provider charge stays unknown. Actual billing can differ. The review is bounded by six minutes
+and a 09:55 Eastern cutoff. Missed sessions get no retrospective decisions. A crash can leave
+a running claim for investigation. Do not delete a claim or replay a paid session to fill a gap.
+
+Each research turn rechecks the global, model and paper controls and the remaining
+estimate. Reducing the budget can stop an active review. Increasing it does not expand
+a run that has started. A request already sent may still complete and incur a charge.
+Generic headline labels are excluded from the evidence match. A running claim still
+unfinished one minute past the six-minute limit appears as interrupted. This display
+does not write to the claim or retry the model. Keep collected data local. No trading
+settings change on rollback.
+The separate browser and backend regression fixtures use synthetic data. Real credentials,
+network availability, provider-specific model compatibility and paid execution must be verified
+independently before treating the study as operational.

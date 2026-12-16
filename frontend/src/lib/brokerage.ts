@@ -1,5 +1,14 @@
-import type { BrokerageAccount } from "../types";
+import type { BrokerageAccount, BrokerageProvider, Brokerages } from "../types";
 import { fmtCcy } from "./format";
+
+/** A successful poll of SnapTrade does not prove every brokerage refreshed. */
+export function hasSavedBalances(provider: BrokerageProvider) {
+  return provider.disabled || provider.accounts.some(a => a.stale || !a.syncedAt);
+}
+
+export function staleBrokerages(brokerages?: Brokerages | null): string[] {
+  return (brokerages?.providers ?? []).filter(hasSavedBalances).map(p => p.broker);
+}
 
 /** Native per-currency cash line: "US$914.17 + C$67.31" (or the plain total). */
 export function cashText(a: Pick<BrokerageAccount, "cash" | "currency" | "cashBalances">): string {

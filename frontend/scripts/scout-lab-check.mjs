@@ -1,11 +1,71 @@
 // Synthetic session and outcomes for the offline Scout desk fixture.
 import assert from "node:assert/strict";
 
+function independentReport(day, start, end) {
+  const empty = day !== end;
+  const stats = { plans: 4, reviewed: 3, take: 1, pass: 1, uncertain: 1, missing: 1, coverage: 0.75,
+    matched: 2, matchedTake: 1, matchedPass: 1, unresolved: 0, ineligible: 0, matchedDays: 2,
+    baselineMeanR: -0.30, policyMeanR: 0.32, policyDeltaR: 0.62, selectedMeanR: 0.64, deltaR: 0.94 };
+  const sources = lane => [
+    { id: "S1", ticker: "ALFA", kind: "filings", title: "Quarterly results", publisher: "Issuer filings",
+      publishedAt: "2026-12-10T14:00:00Z", url: "https://" + lane + ".invalid/filing" },
+    { id: "S2", ticker: "ALFA", kind: "reporting", title: "Industry demand update", publisher: "Example News",
+      publishedAt: "2026-12-10T15:30:00Z", url: "https://" + lane + ".invalid/story" },
+    { id: "S1", ticker: "BRVO", kind: "reporting", title: "Different issuer", publisher: "Example News",
+      publishedAt: "2026-12-10T16:00:00Z", url: "https://brvo.invalid/story" },
+    { id: "S3", ticker: "CRWN", kind: "reporting", title: "Unusable saved link", publisher: "Archive",
+      publishedAt: "2026-12-10T15:30:00Z", url: "data:text/plain,invalid" },
+  ];
+  const reviews = {
+    claude: { verdict: "take", match: "matched", thesis: "Renewals lifted quarterly revenue.",
+      counterevidence: "New orders slowed in the final month.", changeOfView: "Two more months of slowing orders.",
+      citations: ["S1", "S2"], quotes: { S1: "Renewals grew by twelve percent", S2: "Orders slowed in April" } },
+    gpt: { verdict: "pass", match: "matched", thesis: "Incoming orders lag the industry recovery.",
+      counterevidence: "Renewal revenue is holding up.", changeOfView: "A return to growth in new contracts.",
+      citations: ["S1", "S2"], quotes: { S1: "Renewals grew by twelve percent", S2: "Orders slowed in April" } },
+  };
+  const pick = { candidateId: "alpha-1", ticker: "ALFA", source: "agent_claude", rank: 1, reference: 50,
+    stop: 48, targets: [54, 56], horizon: 5, origin: "saved", reviews, outcome: { status: "closed", netR: 0.64 } };
+  const second = { ...pick, candidateId: "bravo-2", ticker: "BRVO", source: "agent_screen", rank: 2,
+    outcome: { status: "pending", netR: null }, reviews: { claude: null, gpt: { ...reviews.gpt, verdict: "uncertain",
+      match: "abstained", thesis: "Industry evidence is mixed.", citations: ["S3"] } } };
+  const third = { ...pick, candidateId: "crown-3", ticker: "CRWN", source: "agent_screen", rank: 3,
+    outcome: { status: "skipped", netR: null }, reviews: { claude: { ...reviews.claude, verdict: "uncertain",
+      match: "abstained", citations: ["S3"] }, gpt: null } };
+  if (start === "2026-11-12") {
+    const blank = { plans: 1, reviewed: 0, take: 0, pass: 0, uncertain: 0, missing: 1, coverage: 0,
+      matched: 0, matchedTake: 0, matchedPass: 0, unresolved: 0, ineligible: 0, matchedDays: 0,
+      baselineMeanR: null, policyMeanR: null, policyDeltaR: null, selectedMeanR: null, deltaR: null };
+    return { enabled: false, day, sessions: [end], runs: [], shortlist: [
+      { ...pick, origin: "paperMirror", reviews: { claude: null, gpt: null } },
+    ], window: { start, end, plans: 1, daysWithShortlist: 1, lanes: { claude: blank, gpt: blank } }, notes: [] };
+  }
+  return { enabled: false, day, sessions: [end, "2026-12-09"], discoveryEnabled: true, paperSelection: "independent",
+    discovery: {
+      claude: { nominated: 1, supported: 1, filled: 1, closed: 1, meanR: 0.64,
+        ideas: empty ? [] : [{ ...pick, question: "Will renewals persist?", overlap: true }] },
+      gpt: { nominated: 1, supported: 0, filled: 0, closed: 0, meanR: null,
+        ideas: empty ? [] : [{ ...second, question: "Did gross margin change?", overlap: false }] },
+    },
+    runs: empty ? [] : ["claude", "gpt"].map(lane => ({
+      lane, version: "independent-v1", model: lane + "-example", status: "complete",
+      startedAt: end + "T13:15:00Z", completedAt: end + "T13:16:00Z", toolCalls: 2,
+      costUsd: lane === "gpt" ? 0.085 : 0.104, sources: sources(lane),
+      searches: [{ ticker: "ALFA", kind: "filings", status: "ok", count: 1 },
+        { ticker: "ALFA", kind: "reporting", status: "ok", count: 1 }],
+    })),
+    shortlist: empty ? [] : [pick, second, third],
+    window: { start, end, plans: 4, daysWithShortlist: 2, lanes: { claude: stats, gpt: {
+      ...stats, policyMeanR: -0.62, policyDeltaR: -0.32, selectedMeanR: -1.24, deltaR: -0.94 } } },
+    notes: ["The outcomes shown here are simulated."],
+  };
+}
+
 function report(url) {
   const sessions = ["2026-12-11", "2026-12-10"];
   const day = url.searchParams.get("day") || sessions[0];
   const days = Number(url.searchParams.get("days"));
-  const start = days === 14 ? "2026-11-28" : "2026-10-13";
+  const start = days === 14 ? "2026-11-28" : days === 30 ? "2026-11-12" : "2026-10-13";
   const end = sessions[0];
   const candidate = {
     id: "alpha", ticker: "ALFA", lane: "claude", original: "accepted", verdict: "review",
@@ -37,7 +97,8 @@ function report(url) {
     validR: 6, missingR: 0, missingNet: 0, closedNet: 24.12, meanR: 0.12, fillRate: 0.7,
     skipCounts: { capacity: 2, expired: 1 } };
   const paper = { ...lane, closedNet: null, meanR: null, missingNet: 6, missingR: 6, validR: 0 };
-  return { days, day, start, end, sessions, modelSessions: [sessions[0]], research: { version: "lab-1", notes: ["Historical inputs only."],
+  return { days, day, start, end, sessions, modelSessions: [sessions[0]],
+    independent: days === 14 ? undefined : independentReport(day, start, end), research: { version: "lab-1", notes: ["Historical inputs only."],
     runs: [{ lane: "claude", status: "ok", model: "Example", promptVersion: "demo", costUsd: 0.09, toolCalls: 5 }],
     candidates: day === sessions[0] ? [candidate, other] : [] },
     metrics: { start, end, lanes: {
@@ -106,6 +167,74 @@ export async function checkLab({ page, base, screenshot }) {
   await lab.locator("summary").first().click();
   await lab.getByText("capacity · 2", { exact: true }).first().waitFor();
   assert.deepEqual(requests, [["GET", "/api/scout/lab", "?days=60"]]);
+  await action("Independent research");
+  const claude = lab.getByRole("region", { name: "Claude independent review" });
+  const gpt = lab.getByRole("region", { name: "GPT independent review" });
+  const shortlist = lab.getByRole("combobox", { name: "Paper shortlist" });
+  await claude.getByText("Take", { exact: true }).waitFor();
+  await gpt.getByText("Pass", { exact: true }).waitFor();
+  await claude.getByText("New orders slowed in the final month.").waitFor();
+  await gpt.getByText("A return to growth in new contracts.").waitFor();
+  await gpt.getByText(/Matched simulation · 0.000R · difference -0.640R/).waitFor();
+  await lab.getByText("Session cost US$0.085").waitFor();
+  for (const [card, lane] of [[claude, "claude"], [gpt, "gpt"]]) {
+    await card.getByText(/Renewals grew by twelve percent/).waitFor();
+    assert.equal(await card.getByRole("link").count(), 2);
+    const source = card.getByRole("link", { name: /Quarterly results/ });
+    assert.equal(await source.getAttribute("href"), "https://" + lane + ".invalid/filing");
+    assert.match(await source.getAttribute("rel"), /noreferrer/);
+    await card.getByText(/Issuer filings · Dec 10, 2026/).waitFor();
+  }
+  assert.equal(await lab.locator("input").count(), 0);
+  await shot("lab-independent");
+  const discovered = lab.getByRole("region", { name: "Claude discoveries" });
+  const other = lab.getByRole("region", { name: "GPT discoveries" });
+  await other.locator("summary").filter({ hasText: "BRVO" }).waitFor();
+  await discovered.locator("summary").filter({ hasText: /^ALFA/ }).click();
+  await discovered.getByText(/Will renewals persist/).waitFor();
+  await discovered.getByText(/Also on the paper shortlist/).waitFor();
+  assert.equal(await discovered.getByRole("link").count(), 2);
+  await discovered.evaluate(node => node.scrollIntoView({ block: "start" }));
+  await shot("lab-discovery");
+  await discovered.locator("summary").filter({ hasText: /^ALFA/ }).click();
+  if (page.viewportSize().width <= 820) {
+    await claude.evaluate(node => node.scrollIntoView({ block: "start" }));
+    await shot("lab-independent-evidence");
+  }
+  const cohort = lab.getByRole("region", { name: "Claude matched outcomes" });
+  await cohort.getByText("+0.620R", { exact: true }).waitFor();
+  await cohort.getByText("+0.320R", { exact: true }).waitFor();
+  await cohort.getByText("Take-only results").click();
+  await cohort.getByText(/Mean \+0.640R/).waitFor();
+  await cohort.scrollIntoViewIfNeeded();
+  await shot("lab-independent-outcomes");
+  await shortlist.selectOption("bravo-2");
+  await claude.getByText("No saved Claude review for BRVO.").waitFor();
+  await gpt.getByText("Source unavailable").waitFor();
+  assert.equal(await gpt.getByRole("link").count(), 0);
+  await shortlist.selectOption("crown-3");
+  await claude.getByText("Unusable saved link").waitFor();
+  assert.equal(await claude.getByRole("link").count(), 0);
+  await lab.getByText("How to enable daily research").click();
+  await lab.getByText("Settings → Independent research").waitFor();
+  assert.equal(requests.length, 1, "Reviewing evidence should make no new requests");
+  await lab.getByLabel("Session (ET)").selectOption("2026-12-10");
+  await lab.getByText("No paper shortlist for this session").waitFor();
+  await lab.getByText("No independent runs saved for this session.").waitFor();
+  assert.equal(await claude.count(), 0);
+  await shot("lab-no-coverage");
+  await action("Latest research session");
+  await shortlist.waitFor();
+  await lab.getByRole("combobox", { name: "Window" }).selectOption("30");
+  await lab.getByText("From paper records").waitFor();
+  await claude.getByText("No saved Claude review for ALFA.").waitFor();
+  await gpt.getByText("No saved GPT review for ALFA.").waitFor();
+  assert.equal(await lab.getByText("No matched outcomes in this window.").count(), 2);
+  assert.equal(await lab.getByText("Take", { exact: true }).count(), 0);
+  assert.equal(await lab.getByText("Pass", { exact: true }).count(), 0);
+  await shot("lab-legacy-paper");
+  await lab.getByRole("combobox", { name: "Window" }).selectOption("60");
+  await claude.getByText("Take", { exact: true }).waitFor();
   await action("Session replay");
   await lab.getByLabel("Session (ET)").selectOption("2026-12-10");
   await lab.getByText("No candidates to replay").waitFor();
@@ -115,6 +244,9 @@ export async function checkLab({ page, base, screenshot }) {
   await lab.getByRole("combobox", { name: "Window" }).selectOption("14");
   await entry.waitFor();
   assert.equal(requests.at(-1)[2], "?days=14");
+  await action("Independent research");
+  await lab.getByText("Independent research unavailable").waitFor();
+  assert.equal(await shortlist.count(), 0);
   await action("Compare lanes");
   await lab.getByText(/No eligible same-session pairs/).waitFor();
   assert.equal(await lab.getByText("+0.23R", { exact: true }).count(), 0);

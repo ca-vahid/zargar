@@ -1504,6 +1504,29 @@ class ScoutDossier(Base):
     updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class ScoutResearchRun(Base):
+    """One independent review per US session and model. Never an order or trading permission."""
+    __tablename__ = "scout_research_runs"
+    __table_args__ = (UniqueConstraint("day", "lane", name="uq_scout_research_day_lane"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    day: Mapped[str] = mapped_column(String(10), index=True)
+    lane: Mapped[str] = mapped_column(String(16))
+    model: Mapped[str] = mapped_column(String(96))
+    version: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    completed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    cost_usd: Mapped[float | None] = mapped_column(Float)
+    tool_calls: Mapped[int] = mapped_column(Integer, default=0)
+    shortlist: Mapped[list] = mapped_column(JSONVariant, default=list)
+    decisions: Mapped[list] = mapped_column(JSONVariant, default=list)
+    sources: Mapped[list] = mapped_column(JSONVariant, default=list)
+    searches: Mapped[list] = mapped_column(JSONVariant, default=list)
+    discoveries: Mapped[list] = mapped_column(JSONVariant, default=list)
+
+
 class ScoutAgentRun(Base):
     """Scout agent (PLAN section 9): one pre-market research run of one model lane. `transcript` keeps every
     tool call with its result id and text (the evidence the proposals cite); `proposals` keeps each proposal

@@ -101,7 +101,13 @@ def build_scout_routes(app, eng, auth, config) -> None:
         async with eng.sf() as session:
             # All reads, including the matched cohort, see the same committed generation.
             await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-            return await report(session, start, end, day)
+            settings = getattr(eng, "settings", None)
+            enabled = bool(settings and settings.get("techniques.scout.independent_research_enabled") is True)
+            result = await report(session, start, end, day, enabled=enabled)
+            if settings:
+                result["independent"]["discoveryEnabled"] = settings.get("techniques.scout.discovery_enabled") is True
+                result["independent"]["paperSelection"] = settings.get("techniques.scout.paper_selection")
+            return result
 
     @app.get("/api/scout/agent", dependencies=[auth])
     async def scout_agent():
@@ -131,6 +137,7 @@ def build_scout_routes(app, eng, auth, config) -> None:
                 "paired": eng._paired,
                 "permission": eng.scout_permission.status(),
                 "paperMode": eng.settings.get("trading.paper_mode", "follow"),
+                "paperSelection": svc.s("paper_selection", "mirror"),
                 "lastPaperSync": eng._gateway_snapshots[eng._paired][0].isoformat()
                     if eng._paired in eng._gateway_snapshots and eng._gateway_snapshots[eng._paired][2]["portfolioId"] == pid else None,
                 "limitEnd": svc.s("agent_limit_end", "15:30"),

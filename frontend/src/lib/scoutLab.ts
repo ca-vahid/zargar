@@ -41,6 +41,77 @@ export interface ScoutLabLane {
   skipCounts: Record<string, number>;
 }
 
+export type ResearchLane = "claude" | "gpt";
+
+export interface IndependentRun {
+  lane: ResearchLane;
+  version: string;
+  model: string;
+  status: "running" | "complete" | "error" | "budget" | "incomplete" | "skipped";
+  reason?: string | null;
+  startedAt: string;
+  completedAt: string | null;
+  costUsd: number | null;
+  toolCalls: number;
+  sources: {
+    id: string; ticker: string; kind: "filings" | "announcements" | "reporting";
+    title: string; publisher: string; url: string | null; publishedAt: string | null;
+  }[];
+  searches: { ticker: string; kind: string; status: string; count: number }[];
+}
+
+export interface IndependentReview {
+  verdict: "take" | "pass" | "uncertain";
+  thesis: string;
+  counterevidence: string;
+  changeOfView: string;
+  citations: string[];
+  quotes?: Record<string, string>;
+  match: "matched" | "ineligible" | "unresolved" | "abstained";
+}
+
+export interface ResearchPick {
+  candidateId: string;
+  ticker: string;
+  source: string;
+  rank: number | null;
+  reference: number | null;
+  stop: number | null;
+  targets: number[];
+  horizon: number | null;
+  origin: "saved" | "paperMirror";
+  reviews: Record<ResearchLane, IndependentReview | null>;
+  outcome: { status: string; netR: number | null };
+}
+
+export interface ResearchStats {
+  plans: number; reviewed: number; take: number; pass: number; uncertain: number; missing: number;
+  coverage: number | null;
+  matched: number; matchedTake: number; matchedPass: number;
+  unresolved: number; ineligible: number; matchedDays: number;
+  baselineMeanR: number | null; policyMeanR: number | null; policyDeltaR: number | null;
+  selectedMeanR: number | null; deltaR: number | null;
+}
+
+export interface IndependentResearch {
+  enabled: boolean;
+  discoveryEnabled?: boolean;
+  paperSelection?: "independent" | "mirror";
+  discovery?: Record<ResearchLane, {
+    nominated: number; supported: number; filled: number; closed: number; meanR: number | null;
+    ideas: (ResearchPick & { question: string; overlap: boolean })[];
+  }>;
+  day: string | null;
+  sessions: string[];
+  runs: IndependentRun[];
+  shortlist: ResearchPick[];
+  window: {
+    start: string; end: string; daysWithShortlist: number; plans: number;
+    lanes: Record<ResearchLane, ResearchStats>;
+  };
+  notes: string[];
+}
+
 export interface ScoutLab {
   day: string | null;
   days: number;
@@ -48,6 +119,7 @@ export interface ScoutLab {
   end: string;
   sessions: string[];
   modelSessions: string[];
+  independent?: IndependentResearch;
   research: {
     version: string;
     runs: {

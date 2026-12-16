@@ -61,7 +61,34 @@ try {
     const writes = [], errors = [];
     let state = "review";
     await ctx.addInitScript(() => sessionStorage.setItem("zargar_splashed", "1"));
-    await ctx.routeWebSocket("**/*", () => {});
+    let syncSocket;
+    const sendSystem = d => syncSocket.send(JSON.stringify({ t: "system", d }));
+    const gatewayUpdate = stamp => sendSystem({ kind: "broker", broker: {
+      feed: "Fixture", feedConnected: true, snaptradeConnected: true, ibkrConnected: true,
+      ibkr: { syncedAt: new Date().toISOString(), portfolioId: "primary", cashByCurrency: {} },
+      paperGateway: { configured: true, connected: true, syncedAt: stamp },
+    } });
+    const brokerUpdate = disabled => sendSystem({ kind: "brokerage", enabled: true,
+      lastSyncAt: new Date().toISOString(), providers: [
+        { connectionId: "example", broker: "Example Brokerage", type: "read", disabled,
+          accounts: [{ id: "sample", portfolioId: "one", name: "Example Savings", number: "",
+            currency: "USD", cash: 50, equity: 50, positions: [], stale: disabled,
+            syncedAt: disabled ? null : new Date().toISOString() }] },
+      ] });
+    await ctx.routeWebSocket("**/*", ws => {
+      if (state !== "research-settings" && state !== "broker-status") return;
+      syncSocket = ws;
+      gatewayUpdate(new Date(Date.now() - 180_000).toISOString());
+      brokerUpdate(true);
+      if (state !== "research-settings") return;
+      // The app receives these settings from its socket.
+      for (const [suffix, value] of [["paper_selection", "independent"], ["discovery_enabled", true]]) {
+        ws.send(JSON.stringify({ t: "system", d: { kind: "setting", key: "techniques.scout." + suffix, value } }));
+      }
+      for (const [suffix, value] of [["at", "08:15"], ["budget_usd_day", 2], ["enabled", false]]) {
+        ws.send(JSON.stringify({ t: "system", d: { kind: "setting", key: "techniques.scout.independent_research_" + suffix, value } }));
+      }
+    });
     await ctx.route("**/*", async (route) => {
       const request = route.request();
       const { origin, pathname } = new URL(request.url());
@@ -75,6 +102,7 @@ try {
           return route.fulfill({ status: 503, json: { detail: "Temporary test outage" } });
         }
         const fixtures = {
+          "/api/desk/morning": null,
           "/api/auth/config": { required: false, providers: [] },
           "/api/auth/me": { user: { name: "Example", provider: "google" } },
           "/api/scout/agent": fake(state), "/api/techniques": registry,
@@ -83,7 +111,7 @@ try {
             { ok: false, state: "stalled", warnings: [],
             reasons: ["Delivery backlog detected"], gateway: { ledger: { pending: 2 }, frameAgeS: 12 } },
         };
-        return route.fulfill({ json: fixtures[pathname] ?? [] });
+        return route.fulfill({ json: Object.hasOwn(fixtures, pathname) ? fixtures[pathname] : [] });
       }
       if (pathname.startsWith("/art/") || pathname.startsWith("/assets/")) {
         return route.fulfill({ path: path.join(dist, pathname) });
@@ -143,6 +171,49 @@ try {
     await refresh();
     await expectText(/Temporary test outage/);
     await checkLab({ page, base, screenshot });
+    state = "research-settings";
+    await page.goto(base + "/settings");
+    const independent = page.getByRole("region", { name: "Independent research" });
+    await independent.getByText(/Review the paper shortlist with Claude and GPT/).waitFor();
+    assert.equal(await independent.getByRole("switch", {name: "Daily independent research"}).getAttribute("aria-checked"), "false");
+    assert.equal(await independent.getByRole("spinbutton").inputValue(), "2");
+    assert.equal(await independent.getByRole("switch", {name: "Independent stock discovery"}).getAttribute("aria-checked"), "true");
+    assert.equal(await page.getByRole("combobox", { name: "Paper candidate list" }).inputValue(), "independent");
+    await independent.scrollIntoViewIfNeeded();
+    await screenshot("research-settings");
+
+    const panel = page.locator(".settings-grid .panel").filter({hasText: "Data & connections"}).first();
+    if (await panel.evaluate(el => el.classList.contains("panel--folded"))) {
+      await panel.locator(".panel-head").first().click();
+    }
+    const gatewayRow = kind => panel.locator(".setting-row").filter({hasText: "IBKR " + kind + " Gateway"});
+    await gatewayRow("live").getByText("synced", {exact: true}).waitFor();
+    await gatewayRow("paper").getByText("stale", {exact: true}).waitFor();
+    await panel.getByText("partial", {exact: true}).waitFor();
+    await gatewayRow("paper").scrollIntoViewIfNeeded();
+    await screenshot("gateway-status");
+    gatewayUpdate(null);
+    await gatewayRow("paper").getByText("awaiting sync", {exact: true}).waitFor();
+    gatewayUpdate(new Date().toISOString());
+    await gatewayRow("paper").getByText("synced", {exact: true}).waitFor();
+
+    state = "broker-status";
+    await page.evaluate(() => localStorage.setItem("zargar_workspace_view", "live"));
+    await page.goto(base + "/portfolios");
+    const sampleProvider = page.locator("#provider-example");
+    await sampleProvider.getByText("Saved data", {exact:true}).waitFor();
+    assert.doesNotMatch(await sampleProvider.innerText(), /synced \d/i);
+    await expectText("No verified holdings available");
+    await screenshot("saved-holdings");
+    brokerUpdate(false);
+    await sampleProvider.getByText("read-only", {exact:true}).waitFor();
+    assert.equal(await sampleProvider.getByText("Saved data", {exact:true}).count(), 0);
+    await page.goto(base + "/dashboard");
+    await expectText("Saved balances · Example Brokerage");
+    brokerUpdate(false);
+    await page.getByText("Saved balances · Example Brokerage").waitFor({state: "detached"});
+    await page.evaluate(() => localStorage.setItem("zargar_workspace_view", "practice"));
+    state = "unavailable";
     await page.goto(base + "/techniques/tips");
     await expectText("Stalled");
     await expectText(/Delivery backlog detected/);

@@ -16,7 +16,7 @@ import type {
 import { BrokerIcon } from "../components/BrokerIcon";
 import { IconRefresh } from "../components/icons";
 import { LivePrice, ValuePill } from "../components/quotekit";
-import { cashText } from "../lib/brokerage";
+import { cashText, hasSavedBalances, staleBrokerages } from "../lib/brokerage";
 import { useDisplayCurrency, useFmtDisplay, useToDisplay } from "../lib/displayCurrency";
 import { AsyncSection, EmptyState } from "../components/ui";
 import { ResearchBadge } from "../components/ResearchBadge";
@@ -547,6 +547,7 @@ function BrokerageSection({
   const [disp] = useDisplayCurrency();
   const toD = useToDisplay();
   const fmtD = useFmtDisplay();
+  const stale = hasSavedBalances(provider);
   const conv = provider.accounts.map((a) => toD(a.equity, a.currency));
   const total = conv.every((v) => v != null)
     ? fmtCcy(conv.reduce((x, v) => x + (v as number), 0), disp)
@@ -560,8 +561,8 @@ function BrokerageSection({
         <BrokerIcon name={provider.broker} logoUrl={provider.logoUrl} />
         {provider.broker}
         {warnPill && <span className={`status-pill ${warnPill.cls}`}>{warnPill.text}</span>}
-        <span className="sub">synced {lastSyncAt ? fmtDateTime(lastSyncAt) : "never"}</span>
-        <span className="prov-total">{total}</span>
+        <span className="sub">{stale ? "Refresh incomplete" : lastSyncAt ? "Checked " + fmtDateTime(lastSyncAt) : "Waiting for sync"}</span>
+        <span className="prov-total">{provider.accounts.length ? total : "—"}</span>
         <button className="icon-btn" onClick={onRefresh}
           disabled={refreshing} aria-label={`Refresh ${provider.broker}`}
           title="Refresh brokerage data">
@@ -569,10 +570,16 @@ function BrokerageSection({
         </button>
       </div>
       <div className="panel-body">
+        {stale && <p className="metric-sub" role="status">
+          {provider.disabled
+            ? "Reconnect this brokerage in SnapTrade to resume updates. Any balances shown use saved holdings."
+            : "Some balances use saved data. Check the broker before relying on them."}
+        </p>}
         {provider.accounts.map((a) => (
           <div key={a.id} className="mb">
             <div className="acct-head" style={{ display: "flex", alignItems: "baseline", gap: 8, marginBottom: 4 }}>
               <strong>{a.name}</strong>
+              {(provider.disabled || a.stale || !a.syncedAt) && <span className="status-pill wait">Saved data</span>}
               {a.number && <span className="metric-sub">#{a.number}</span>}
               <span className="ccy-chip">{a.currency}</span>
               {a.mismatch && (
@@ -597,7 +604,7 @@ function BrokerageSection({
               </div>
             )}
             {a.positions.length === 0 ? (
-              <div className="metric-sub">no positions</div>
+              <div className="metric-sub">{provider.disabled || a.stale || !a.syncedAt ? "No verified holdings available" : "no positions"}</div>
             ) : isPhone ? (
               <div className="bl-cards" style={{ padding: 0 }}>
                 {a.positions.map((pos) => <BrokeragePosCard key={pos.symbol} pos={pos} accountCurrency={a.currency} />)}
@@ -899,8 +906,11 @@ export function PortfoliosPage() {
   const refresh = async () => {
     setRefreshing(true);
     try {
-      applyBrokerages(await api.refreshBrokerages());
-      toast("success", "Brokerage data refreshed");
+      const updated = await api.refreshBrokerages();
+      applyBrokerages(updated);
+      const cached = staleBrokerages(updated);
+      if (cached.length) toast("info", "Refresh incomplete. Check " + cached.join(", ") + ".");
+      else toast("success", "Brokerage data refreshed");
     } catch (e: any) {
       toast("error", e.message);
     } finally {

@@ -833,7 +833,8 @@ class AgentDesk:
             await s.commit()
         await self.svc.desk._plan_entry(cid, book, ticker, day, int(plan["horizon"]), config=cfg)
         lanes = {x.strip() for x in str(self.svc.s("paper_lanes", "") or "").split(",") if x.strip()}
-        if bool(self.svc.s("paper_enabled", False)) and book in lanes and not await self._paper_holds(ticker):
+        if (self.svc.s("paper_selection", "mirror") == "mirror" and self.svc.s("paper_enabled", False) is True
+                and book in lanes and not await self._paper_holds(ticker)):
             # PLAN 9.10: the same pick and plan on the paper book, judged by the same entry rule at the same slot;
             # one paper position per name (2026-10-30: the agent and the screen both picked GILD -> two entries)
             await self.svc.desk._plan_entry(cid, PAPER_BOOK, ticker, day, int(plan["horizon"]),

@@ -36,6 +36,7 @@ from .. import events as ev
 from ..domain import new_id
 from ..options import occ
 from ..models import BrokerageAccount, Order, Portfolio
+from ..portfolio import StalePortfolioSnapshot
 from .base import BrokerOrder, ExecReport, Executor
 
 log = logging.getLogger("zargar.snaptrade")
@@ -890,6 +891,7 @@ class SnapTradeSync:
         self.last_sync_at: str | None = None
         self.providers: list[dict] = []
         self._sync_lock = asyncio.Lock()
+        self._disabled: set[str] = set()  # one event per continuous incident per connection
 
     def account_for(self, portfolio_id: str) -> str | None:
         return self._portfolio_to_account.get(portfolio_id)
@@ -930,20 +932,63 @@ class SnapTradeSync:
                 "disabled": bool(conn.get("disabled")),
                 "accounts": [],
             }
-            if conn.get("disabled"):
+            if conn.get("disabled") and cid not in self._disabled:
                 await self._journal.append(
                     ev.BROKER_DISCONNECTED,
                     {"broker": "snaptrade", "connection": conn_by_id[cid]["broker"],
-                     "error": "connection disabled — re-authorize via snaptrade_check"})
+                     "error": "connection disabled — reconnect in SnapTrade"})
+                self._disabled.add(cid)
+            elif not conn.get("disabled") and cid in self._disabled:
+                await self._journal.append(ev.BROKER_CONNECTED, {
+                    "broker": "snaptrade", "connection": conn_by_id[cid]["broker"],
+                    "reason": "authorization restored"})
+                self._disabled.discard(cid)
 
+        # A disabled authorization can still supply cached numbers. Keep the last
+        # committed local quantities instead and never advance its freshness stamp.
         for acct in accounts or []:
-            await self._sync_account(acct, conn_by_id)
+            cid = str(acct.get("brokerage_authorization") or "")
+            if cid and cid in conn_by_id and cid not in self._disabled:
+                await self._sync_account(acct, conn_by_id)
+        await self._retain_unverified(conn_by_id)
 
         self.providers = list(conn_by_id.values())
         self.last_sync_at = dt.datetime.now(dt.timezone.utc).isoformat()
         payload = self.payload()
         self._bus.publish(topics.SYSTEM, {"kind": "brokerage", **payload})
         return payload
+
+    async def _retain_unverified(self, providers: dict[str, dict]) -> None:
+        """Retain the account link even when an authorization or a data read failed.
+
+        This also works before the first successful poll after a process restart.
+        The UI needs the link to keep disconnected accounts grouped and labeled.
+        """
+        present = {a["id"] for provider in providers.values() for a in provider["accounts"]}
+        missing = self._account_to_portfolio.keys() - present
+        if not missing:
+            return
+        async with self._sf() as s:
+            links = (await s.scalars(select(BrokerageAccount).where(
+                BrokerageAccount.id.in_(missing), BrokerageAccount.venue == "snaptrade"))).all()
+        for link in links:
+            pid = link.portfolio_id
+            book = self._positions.portfolio(pid)
+            if not book or book.get("archived"):
+                continue
+            provider = providers.setdefault(link.connection_id or link.id, {
+                "connectionId": link.connection_id or "", "broker": link.institution or "Unknown brokerage",
+                "type": "read", "disabled": True, "accounts": []})
+            positions = [{"symbol": p["symbol"], "qty": p["qty"], "avgCost": p["avgCost"],
+                          "currency": p["currency"], "price": p["last"], "marketValue": p["marketValue"]}
+                         for p in self._positions.positions_list(pid) if abs(p["qty"]) > 1e-9]
+            provider["accounts"].append({
+                "id": link.id, "portfolioId": pid, "institution": link.institution or "",
+                "name": book["name"], "number": link.number or "", "currency": book["baseCurrency"],
+                "accountType": link.account_type or "", "cash": round(book["cash"], 2),
+                "equity": round(await self._positions.equity(pid), 2), "positions": positions,
+                "syncedAt": None, "stale": True,
+            })
 
     def payload(self) -> dict:
         return {
@@ -971,10 +1016,12 @@ class SnapTradeSync:
         else:
             await self._maybe_rename(portfolio_id, display_name)
 
+        revision = self._positions.revision(portfolio_id)
         cash, cash_balances = await self._fetch_cash(account_id, currency, acct)
+        cash_known = cash is not None
         positions = await self._fetch_positions(account_id)
         held = [p for p in self._positions.positions_list(portfolio_id) if abs(float(p.get("qty") or 0)) > 1e-9]
-        if positions is None or (cash is None and not cash_balances and not positions and held):
+        if positions is None or (not cash_known and not cash_balances):
             # 2026-11-19: an outage answer (no balances, no positions) for a book that holds shares is NOT a flat
             # account - the 13:31 ET sync level-set Wealthsimple's 22 ANT to 0. Skip this pass; the book stands.
             skip_key = (account_id, "unavailable", dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H"))
@@ -1013,20 +1060,27 @@ class SnapTradeSync:
             except Exception:  # pragma: no cover
                 log.debug("ensure_symbol failed for %s", p["symbol"])
 
-        await self._positions.sync_portfolio_state(
-            portfolio_id, cash=cash,
-            positions=[{"symbol": p["symbol"], "secType": p.get("secType", "STK"),
-                        "qty": p["qty"], "avgCost": p["avgCost"],
-                        "currency": p.get("currency"),
-                        "price": p.get("price")} for p in positions])
+        try:
+            await self._positions.sync_portfolio_state(
+                portfolio_id, cash=cash, expected_revision=revision,
+                positions=[{"symbol": p["symbol"], "secType": p.get("secType", "STK"),
+                            "qty": p["qty"], "avgCost": p["avgCost"],
+                            "currency": p.get("currency"),
+                            "price": p.get("price")} for p in positions])
+        except StalePortfolioSnapshot:
+            await self._journal.append(
+                "SnapTradeSyncSkipped", {"reason": "position changed during sync"},
+                aggregate_type="portfolio", aggregate_id=portfolio_id, portfolio_id=portfolio_id)
+            return
 
         now = dt.datetime.now(dt.timezone.utc)
-        async with self._sf() as session:
-            row = await session.get(BrokerageAccount, account_id)
-            if row is not None:
-                row.last_synced_at = now
-                row.meta = {"balance": acct.get("balance"), "rawName": acct.get("name")}
-                await session.commit()
+        if cash_known:
+            async with self._sf() as session:
+                row = await session.get(BrokerageAccount, account_id)
+                if row is not None:
+                    row.last_synced_at = now
+                    row.meta = {"balance": acct.get("balance"), "rawName": acct.get("name")}
+                    await session.commit()
 
         equity = await self._positions.equity(portfolio_id)
         # Cross-check our FX-converted equity against the broker's own total —
@@ -1066,7 +1120,8 @@ class SnapTradeSync:
             "brokerTotal": round(broker_total, 2) if broker_total else None,
             "brokerSyncedAt": broker_synced_at,
             "mismatch": mismatch,
-            "syncedAt": now.isoformat(),
+            "syncedAt": now.isoformat() if cash_known else None,
+            "stale": not cash_known,
             "positions": positions,
         }
         target = conn_by_id.get(conn_id)
@@ -1139,33 +1194,72 @@ class SnapTradeSync:
                 "GET", f"/api/v1/accounts/{account_id}/balances")
         except (SnapTradeError, SnapTradeUnknownOutcome):
             balances = None
-        entries: list[dict] = []
-        if isinstance(balances, list):
-            for bal in balances:
-                cur = (bal.get("currency") or {})
-                code = str((cur.get("code") if isinstance(cur, dict) else cur) or "").upper()
-                if bal.get("cash") is None or not code:
-                    continue
-                entries.append({"currency": code, "cash": float(bal["cash"])})
-        if entries:
-            fx = self._positions.fx
-            total = 0.0
-            for e in entries:
-                if abs(e["cash"]) < 0.005:
-                    continue
-                # FX markets close for the weekend: the last rate (up to 4 days old) beats none
-                r = fx.rate(e["currency"], currency) or fx.rate(e["currency"], currency, max_age_ms=4 * 86_400_000)
-                if r is None:
-                    return None, entries
-                total += e["cash"] * r
-            return total, entries
-        amount = ((acct.get("balance") or {}).get("total") or {}).get("amount")
-        if amount is None:
-            # 2026-11-19 13:31 ET: SnapTrade answered "balance n/a" with no balances for Webull + Wealthsimple (an
-            # upstream outage). Reading that as $0 zeroed a real book and tripped a -100% loss halt. No data is
-            # UNKNOWN, never zero: the caller keeps the book's cash.
+        # Account totals include securities. Only complete currency wallets can
+        # establish cash. Absent, malformed or duplicate currencies mean unknown.
+        if not isinstance(balances, list) or not balances:
             return None, []
-        return float(amount), []
+        entries: list[dict] = []
+        seen = set()
+        for bal in balances:
+            if not isinstance(bal, dict) or isinstance(bal.get("cash"), bool):
+                return None, []
+            cur = bal.get("currency") or {}
+            code = str((cur.get("code") if isinstance(cur, dict) else cur) or "").strip().upper()
+            try:
+                amount = float(bal.get("cash"))
+            except (TypeError, ValueError, OverflowError):
+                return None, []
+            if not code or code in seen or not math.isfinite(amount):
+                return None, []
+            seen.add(code)
+            entries.append({"currency": code, "cash": amount})
+        fx = self._positions.fx
+        total = 0.0
+        for entry in entries:
+            if abs(entry["cash"]) < 0.005:
+                continue
+            rate = (fx.rate(entry["currency"], currency)
+                    or fx.rate(entry["currency"], currency, max_age_ms=4 * 86_400_000))
+            if rate is None or not math.isfinite(rate) or rate <= 0:
+                return None, entries
+            total += entry["cash"] * rate
+        return (total, entries) if math.isfinite(total) else (None, [])
+
+    @staticmethod
+    def _parse_positions(rows, *, unified: bool) -> list[dict] | None:
+        """Distinguish a verified empty list from a broken or partial response."""
+        if not isinstance(rows, list):
+            return None
+        result, keys = [], set()
+        for row in rows:
+            if not isinstance(row, dict):
+                return None
+            if unified:
+                instrument = row.get("instrument")
+                if not isinstance(instrument, dict) or not instrument.get("kind"):
+                    return None
+                if str(instrument["kind"]).lower() not in _EQUITY_KINDS | {"option"}:
+                    continue  # crypto and other asset classes are outside this projection
+            try:
+                qty = row.get("units")
+                if not unified and qty is None:
+                    qty = row.get("fractional_units")
+                if isinstance(qty, bool) or not math.isfinite(float(qty)):
+                    return None
+                if abs(float(qty)) < 1e-12:
+                    continue
+                item = extract_unified_position(row) if unified else extract_position(row)
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                return None
+            if (not item or not item["symbol"] or not math.isfinite(item["avgCost"])
+                    or not math.isfinite(item.get("price") or 0)):
+                return None
+            key = (item["symbol"], item["secType"])
+            if key in keys:
+                return None
+            keys.add(key)
+            result.append(item)
+        return result
 
     async def _fetch_positions(self, account_id: str) -> list[dict] | None:
         """Parsed positions via the unified endpoint, legacy as fallback. None = the fetch FAILED (unknown) - never
@@ -1175,8 +1269,7 @@ class SnapTradeSync:
                 "GET", f"/api/v1/accounts/{account_id}/positions/all")
             if not isinstance(payload, dict) or "results" not in payload:
                 return None
-            rows = payload.get("results")
-            return [p for p in (extract_unified_position(r) for r in rows or []) if p]
+            return self._parse_positions(payload.get("results"), unified=True)
         except SnapTradeError as exc:
             if exc.status not in (404, 410):
                 log.warning("positions/all failed for %s: %s", account_id, exc)
@@ -1191,8 +1284,7 @@ class SnapTradeSync:
         except (SnapTradeError, SnapTradeUnknownOutcome) as exc:
             log.warning("positions fetch failed for %s: %s", account_id, exc)
             return None
-        rows = rows if isinstance(rows, list) else []
-        return [p for p in (extract_position(r) for r in rows) if p]
+        return self._parse_positions(rows, unified=False)
 
 
 def now_iso() -> str:

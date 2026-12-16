@@ -1,4 +1,5 @@
 import { useWorkspace } from "../lib/workspace";
+import { staleBrokerages } from "../lib/brokerage";
 import { useTechniques } from "../lib/techniques";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, getAuthToken, setAuthToken } from "../lib/api";
@@ -136,6 +137,24 @@ function TextCell({ k, label, hint, upper }: { k: string; label: string; hint?: 
         onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />
     </label>
   );
+}
+
+function GatewaySyncRow({ label, connected, syncedAt, optional }: {
+  label: string; connected: boolean; syncedAt?: string | null; optional?: boolean;
+}) {
+  const interval = useStore(s => Number(s.settings["ibkr.sync_seconds"] ?? 60));
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, [syncedAt]);
+  const stamp = syncedAt ? Date.parse(syncedAt) : NaN;
+  const age = now - stamp;
+  const fresh = connected && age >= 0 && age <= Math.max(120, 2 * interval) * 1000;
+  const hint = Number.isFinite(stamp) ? "Last account sync " + new Date(stamp).toLocaleString() : "No verified account sync";
+  return <StatusRow label={label} hint={hint} dimWhenOff={optional && !connected}
+    ok={fresh} text={!connected ? "offline" : fresh ? "synced" : Number.isFinite(stamp) ? "stale" : "awaiting sync"} />;
 }
 
 function StatusRow({ label, hint, ok, text, dimWhenOff }: {
@@ -300,11 +319,15 @@ function AccountPanel() {
 }
 
 export function SettingsPage() {
+  const settings = useStore(s => s.settings);
+  const researchOn = settings["techniques.scout.independent_research_enabled"] === true;
+  const discoveryOn = settings["techniques.scout.discovery_enabled"] === true;
   const retired = useTechniques().filter(t => t.retired).map(t => t.id);
   const emActive = !retired.includes("enhanced_market");
   const teamActive = !retired.includes("team2");
   const openPage = useStore(s => s.setPage);
   const broker = useStore((s) => s.broker);
+  const stale = staleBrokerages(useStore(s => s.brokerages));
   const allPortfolios = useStore((s) => s.portfolios);
   const mode = useWorkspace();   // the VIEW (W6.5) - not real-order routing
   // the account list follows the trading mode (set in the top banner):
@@ -346,6 +369,63 @@ export function SettingsPage() {
       <h2 className="page-title">Settings</h2>
       <AccountPanel />
       <MobilePanel />
+      {"techniques.scout.independent_research_enabled" in settings && (
+        <section className="panel mb" aria-label="Independent research">
+          <div className="panel-head">Independent research <span className="sub">Scout</span></div>
+          <div className="panel-body">
+            <div className="setting-row">
+              <div className="lbl">Review the paper shortlist with Claude and GPT
+                <small id="research-info">At {String(settings["techniques.scout.independent_research_at"] ?? "08:15")} ET on market days.
+                  Uses paid models and sends ticker searches to external sources. No orders or changes to trading permissions.
+                  Results appear in Scout → Research lab.</small>
+              </div>
+              <button className="ghost-btn" type="button" role="switch" aria-checked={researchOn}
+                aria-label="Daily independent research" aria-describedby="research-info"
+                onClick={() => patch("techniques.scout.independent_research_enabled", !researchOn)}>
+                {researchOn ? "On" : "Off"}
+              </button>
+            </div>
+            {"techniques.scout.discovery_enabled" in settings && (
+              <div className="setting-row">
+                <div className="lbl">Independent stock discovery
+                  <small>Each reviewer can nominate up to two stocks before seeing the paper list. Simulation only, within the shared research budget.</small>
+                </div>
+                <button type="button" role="switch" aria-label="Independent stock discovery" className="ghost-btn"
+                  disabled={!researchOn && !discoveryOn} aria-checked={discoveryOn}
+                  onClick={() => patch("techniques.scout.discovery_enabled", !discoveryOn)}>
+                  {discoveryOn ? "On" : "Off"}
+                </button>
+              </div>
+            )}
+            <Cells>
+              <NumCell k="techniques.scout.independent_research_budget_usd_day" step={0.25}
+                label="Daily budget (USD)"
+                hint="Separate estimated model cost across both independent reviewers. Enter 0–10. Zero stops new reviews." />
+            </Cells>
+            <p className="sub">Each reviewer gets half. Estimates depend on the configured model rates. Provider charges can differ.</p>
+          </div>
+        </section>
+      )}
+      {"techniques.scout.paper_selection" in settings && (
+        <section className="panel mb" aria-label="Paper selection">
+          <div className="panel-head">Paper selection <span className="sub">IBKR paper · Scout</span></div>
+          <div className="panel-body">
+            <label className="setting-row"><span className="lbl">Candidate list
+              <small>The independent screen runs at 07:25 ET and ignores simulated holdings. A mode change does not cancel existing orders or remove protective stops.</small>
+            </span>
+              <select aria-label="Paper candidate list" value={String(settings["techniques.scout.paper_selection"])}
+                onChange={e => { const mode = e.target.value;
+                  if (window.confirm("Change how future paper candidates are selected? Existing trades stay managed.")) {
+                    void patch("techniques.scout.paper_selection", mode);
+                  }
+                }}>
+                <option value="independent">Paper only</option>
+                <option value="mirror">Mirror simulator</option>
+              </select>
+            </label>
+          </div>
+        </section>
+      )}
       {!emActive && (
         <div className="panel mb">
           <div className="panel-head">Active techniques</div>
@@ -666,10 +746,13 @@ export function SettingsPage() {
               <StatusRow label="Alpaca stream" hint="full-SIP live quotes for US symbols; Yahoo covers the rest"
                 ok={Boolean(alpacaConnected)} text={alpacaConnected ? "streaming" : "down — Yahoo fallback"} />
             )}
-            <StatusRow label="SnapTrade" hint="Wealthsimple + Webull via aggregator" dimWhenOff
-              ok={Boolean(broker?.snaptradeConnected)} text={broker?.snaptradeConnected ? "connected" : "off"} />
-            <StatusRow label="IBKR gateway" hint="native connection for live/paper" dimWhenOff
-              ok={Boolean(broker?.ibkrConnected)} text={broker?.ibkrConnected ? "connected" : "off"} />
+            <StatusRow label="SnapTrade" hint={stale.length ? "Check saved balances in Portfolios for " + stale.join(", ") : "Brokerage account connection"}
+              dimWhenOff={!stale.length} ok={Boolean(broker?.snaptradeConnected) && !stale.length}
+              text={stale.length ? "partial" : broker?.snaptradeConnected ? "connected" : "off"} />
+            <GatewaySyncRow label={broker?.paperGateway?.configured ? "IBKR live Gateway" : "IBKR gateway"}
+              optional={!broker?.paperGateway?.configured} connected={!!broker?.ibkrConnected} syncedAt={broker?.ibkr?.syncedAt} />
+            {broker?.paperGateway?.configured && <GatewaySyncRow label="IBKR paper Gateway"
+              connected={broker.paperGateway.connected} syncedAt={broker.paperGateway.syncedAt} />}
             <Group>SnapTrade</Group>
             <ToggleRow k="snaptrade.enabled" label="Enable SnapTrade"
               hint="needs ZARGAR_SNAPTRADE_* credentials in .env, restart backend" />

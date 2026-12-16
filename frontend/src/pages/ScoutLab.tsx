@@ -4,13 +4,14 @@ import { api } from "../lib/api";
 import type { ScoutLab, ScoutLabCandidate, ScoutLabLane, ScoutLabSkill } from "../lib/scoutLab";
 import { fmtCcy } from "../lib/format";
 import { useAsync } from "../lib/useAsync";
+import { IndependentTab } from "./ScoutIndependent";
 import "./scout-lab.css";
 
 type Plan = NonNullable<ScoutLabCandidate["plan"]>;
 const verdict = { supported: "Supported", review: "Needs review", incomplete: "Incomplete" };
 const original = { accepted: "Accepted", rejected: "Rejected", screen: "Screen only" };
 const markLabel = { ...verdict, ok: "Available", warning: "Caution", missing: "Missing", skipped: "Skipped" };
-const laneNames: Record<string, string> = { claude: "Claude", gpt: "GPT", screen: "Screen", random: "Random twin" };
+const laneNames: Record<string, string> = { claude: "Claude", gpt: "GPT", screen: "Screen", paper_screen: "Independent paper screen", random: "Random twin" };
 
 function laneName(key: string) {
   return laneNames[key.replace(/^agent_/, "")] ?? key.replaceAll("_", " ");
@@ -25,9 +26,16 @@ function risk(value: number | null) {
 export function ScoutLabTab() {
   const [days, setDays] = useState(60);
   const [day, setDay] = useState<string>();
-  const [compare, setCompare] = useState(false);
+  const [view, setView] = useState<"session" | "comparison" | "independent">("session");
+  const compare = view === "comparison";
+  const independent = view === "independent";
   const { data, loading, error, reload } = useAsync(() => api.scoutLab(days, day), [days, day]);
   const current = data && data.days === days && (!day || day === data.day) ? data : null;
+  const researchDays = data?.independent?.sessions ?? [];
+  const sessions = independent && data
+    ? [...new Set([...researchDays, ...data.sessions])].sort().reverse()
+    : data?.sessions ?? [];
+  const latest = independent ? researchDays[0] : data?.modelSessions?.[0];
   return (
     <section className="scout-lab" aria-label="Scout research lab">
       <header className="lab-row">
@@ -36,8 +44,9 @@ export function ScoutLabTab() {
           <p>Review saved evidence without paid calls, broker access or orders.</p>
         </div>
         <div className="seg" role="group" aria-label="Research view">
-          <button type="button" className={!compare ? "on" : ""} aria-pressed={!compare} onClick={() => setCompare(false)}>Session replay</button>
-          <button type="button" className={compare ? "on" : ""} aria-pressed={compare} onClick={() => setCompare(true)}>Compare lanes</button>
+          <button type="button" className={view === "session" ? "on" : ""} aria-pressed={view === "session"} onClick={() => setView("session")}>Session replay</button>
+          <button type="button" className={compare ? "on" : ""} aria-pressed={compare} onClick={() => setView("comparison")}>Compare lanes</button>
+          <button type="button" className={independent ? "on" : ""} aria-pressed={independent} onClick={() => setView("independent")}>Independent research</button>
         </div>
       </header>
       <div className="lab-controls">
@@ -47,24 +56,27 @@ export function ScoutLabTab() {
           </select>
         </label>
         {!compare && <label>Session (ET)
-          <select disabled={!data?.sessions.length || loading} value={day ?? data?.day ?? ""}
+          <select disabled={!sessions.length || loading} value={day ?? data?.day ?? ""}
             onChange={e => setDay(e.target.value)}>
-            {!data?.sessions.length && <option value="">—</option>}
-            {data?.sessions.map(date => <option key={date} value={date}>{date}{data.modelSessions?.includes(date) ? " · model picks" : ""}</option>)}
+            {!sessions.length && <option value="">—</option>}
+            {sessions.map(date => <option key={date} value={date}>{date}
+              {independent ? (researchDays.includes(date) ? " · study" : "") : (data?.modelSessions?.includes(date) ? " · model picks" : "")}
+            </option>)}
           </select>
         </label>}
-        {!compare && current?.modelSessions?.length && current.day !== current.modelSessions[0] ?
-          <button type="button" className="ghost-btn" disabled={loading} onClick={() => setDay(current.modelSessions[0])}>
-            Latest model proposals
+        {!compare && current && latest && current.day !== latest ?
+          <button type="button" className="ghost-btn" disabled={loading} onClick={() => setDay(latest)}>
+            {independent ? "Latest research session" : "Latest model proposals"}
           </button> : null}
         {compare && current && <p>Planned entry dates from {current.start} to {current.end} ET</p>}
         <button type="button" className="ghost-btn" disabled={loading} onClick={reload}>
-          {compare ? "Refresh comparison" : "Rerun checks"}
+          {compare ? "Refresh comparison" : independent ? "Refresh saved research" : "Rerun checks"}
         </button>
       </div>
       {error ? <ErrorState message={error} onRetry={reload} />
         : loading || !current ? <Spinner label="Reading saved Scout evidence…" />
         : compare ? <Comparison metrics={current.metrics} />
+        : independent ? <IndependentTab key={current.day} research={current.independent} />
         : <Session key={current.day} research={current.research} />}
     </section>
   );

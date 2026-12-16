@@ -13,6 +13,7 @@ from ...marketstructure.market_calendar import is_trading_day
 from ...models import Portfolio, ScoutCandidate, ScoutEntry
 from .agent import AGENT_BOOKS, BOOK_OF, PAPER_BOOK, RANDOM_BOOK
 from .form4 import ET
+from .selection import PAPER_SOURCE
 
 
 def _risk_multiple(row: Row) -> float | None:
@@ -126,7 +127,7 @@ async def comparison(session: AsyncSession, start: str, end: str) -> dict:
     query = (
         select(e.book, e.candidate_id, e.ticker, e.entry_date, e.status, e.reason, e.entry_ts,
                e.entry_price, e.stop_price, e.qty, e.net_pnl,
-               e.config["mirrorOf"].as_string().label("mirror"),
+               e.config["mirrorOf"].as_string().label("mirror"), e.config["source"].as_string().label("source"),
                ScoutCandidate.evidence["matchedCandidateId"].as_string().label("matched_id"),
                ScoutCandidate.evidence["matchedTicker"].as_string().label("matched_ticker"))
         .outerjoin(ScoutCandidate, ScoutCandidate.id == e.candidate_id)
@@ -144,7 +145,7 @@ async def comparison(session: AsyncSession, start: str, end: str) -> dict:
             books[row.book].append(row)
             if row.book == PAPER_BOOK:
                 source = row.mirror if row.mirror in AGENT_BOOKS else "unknown"
-                mirrors[source].append(row)
+                mirrors[PAPER_SOURCE if row.source == PAPER_SOURCE else source].append(row)
 
     matched = _matched(books[BOOK_OF["claude"]], books[RANDOM_BOOK])
     return {
@@ -156,7 +157,7 @@ async def comparison(session: AsyncSession, start: str, end: str) -> dict:
         "notes": [
             "Dates select planned entries. Outcomes include later fills and exits. Fill rates include pending plans.",
             "R is closed net divided by initial risk. Missing net leaves the total blank. Invalid risk omits that R.",
-            "Paper mirrors show recorded Scout results, including estimated costs. Broker totals may differ.",
+            "Paper results use saved Scout records and may include estimated costs. Broker totals may differ.",
             "Differences are Claude minus random. The unpaired comparison uses every valid close in each lane.",
             (f"{matched['pairs']} same-session pairs across {matched['sessions']} US trading days. "
              "Matching selects for fills and closes. These observations cannot establish an edge."),

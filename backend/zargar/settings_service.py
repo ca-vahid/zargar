@@ -608,6 +608,11 @@ DEFAULTS: dict[str, Any] = {
     # trades each morning for SIMULATED research books ($10k each, 1% risk per trade); code checks every proposal
     # and sizes it; comparison lanes = GPT on the same tools, a random twin per Claude pick, the screen's top names.
     # PREREGISTERED for the sample from agent_sample_start: do not tune mid-sample (gate: agent_score.py).
+    "techniques.scout.paper_selection": "mirror",           # independent = no simulator copies
+    "techniques.scout.discovery_enabled": False,            # shadow-only nominations, same research allowance
+    "techniques.scout.independent_research_enabled": False,   # separate shadow reviews of pending paper candidates
+    "techniques.scout.independent_research_at": "08:15",     # ET, after the original screen, before entry
+    "techniques.scout.independent_research_budget_usd_day": 2.0,  # total across both reviewers, opt-in
     "techniques.scout.agent_enabled": True,
     "techniques.scout.agent_at": "07:30",             # ET, before the 10:00-11:30 entry window
     "techniques.scout.agent_review_at": "16:45",      # ET, the week's last session: lessons from closed cases
@@ -1050,7 +1055,23 @@ class SettingsService:
                 raise KeyError("techniques.tip.books: " + "; ".join(errs))
         if key == "trading.paper_mode" and value not in ("follow", "on", "off", "scout"):
             raise KeyError("trading.paper_mode must be follow, scout, on or off")
-        if key in ("techniques.scout.alerts_enabled", "ibkr.paper_convert_currencies") and type(value) is not bool:
+        if key == "techniques.scout.paper_selection" and value not in ("independent", "mirror"):
+            raise KeyError("Choose independent or mirror paper selection")
+        if key == "techniques.scout.discovery_enabled" and type(value) is not bool:
+            raise KeyError("Discovery requires a boolean")
+        if key == "techniques.scout.independent_research_budget_usd_day":
+            if type(value) not in (float, int) or not 0 <= value <= 10:
+                raise KeyError("Independent research needs a daily budget from 0 to 10 USD")
+        if key == "techniques.scout.independent_research_at":
+            import datetime as dt
+            try:
+                clock = dt.datetime.strptime(str(value), "%H:%M")
+                if clock.strftime("%H:%M") != value or value >= "09:55":
+                    raise ValueError
+            except ValueError:
+                raise KeyError("Choose an independent research time in HH:MM before 09:55 ET") from None
+        if key in ("techniques.scout.alerts_enabled", "ibkr.paper_convert_currencies",
+                   "techniques.scout.independent_research_enabled") and type(value) is not bool:
             raise KeyError(f"{key} requires a boolean")
         if key == "ibkr.paper_cash_currency" and value not in ("USD", "CAD"):
             raise KeyError("The paper cash currency must be USD or CAD")

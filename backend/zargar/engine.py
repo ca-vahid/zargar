@@ -20,7 +20,7 @@ from .events import Journal
 from .marketdata import BarAggregator, BarPersister, QuoteCache, load_bars, persist_bars
 from .models import Order, Portfolio, Watchlist
 from .orders import OrderManager
-from .portfolio import ET, PositionKeeper
+from .portfolio import ET, PositionKeeper, StalePortfolioSnapshot
 from .risk import HaltState, RiskGate
 from .settings_service import SettingsService
 
@@ -34,6 +34,7 @@ DEFAULT_WATCHLIST = ["AAPL", "MSFT", "NVDA", "TSLA", "AMD", "SPY", "SHOP.TO", "T
 _ROUTINE_SYNC_REFUSALS = frozenset({
     "account summary timed out", "account summary unavailable",
     "gateway disconnected", "gateway session changed during summary",
+    "position changed during sync",
 })
 _SYNC_PAGE_AFTER = 3
 
@@ -260,7 +261,13 @@ class Engine:
                 # until it is caught up an IBKR order is refused visibly (not connected), never queued blind.
                 self._ibkr_start_task = asyncio.create_task(self.ibkr.start(), name="ibkr-start")
             else:
-                await self.ibkr.catch_up()       # the early connect could not deliver its catch-up
+                # An early quote-feed connection may have read fills before its receiver existed.
+                result = await self.ibkr.catch_up()
+                self.ibkr.caught_up = self.ibkr.connected and result.get("ok", True)
+                if self.ibkr.caught_up:
+                    await self._ibkr_state("ready", {})
+                elif self.ibkr.connected:
+                    self.ibkr._schedule_catch_up_retry()
         if self.snaptrade is not None:
             self.snaptrade.on_report = self.orders.on_report
             await self.snaptrade.start()
@@ -562,16 +569,29 @@ class Engine:
         async with self.sf() as session:
             return (await session.get(Execution, exec_id)) is not None
 
+    def _publish_broker_state(self) -> None:
+        # Use the same authenticated system update as the feed monitor. A UI
+        # subscriber error must never invalidate a committed account sync.
+        try:
+            self.bus.publish(topics.SYSTEM, {"kind": "broker", "broker": self.broker_state()})
+        except Exception:
+            log.exception("Could not notify clients of a broker state change")
+
     async def _ibkr_state(self, kind: str, data: dict, *, paper=False) -> None:
         broker = self.paper_ibkr if paper else self.ibkr
         if self._paired:
             data = {k: v for k, v in data.items() if k != "accounts"}
             data["gateway"] = "paper" if paper else "live"
+        if kind == "replay_pending":
+            setting = "ibkr.paper_portfolio_id" if paper else "ibkr.portfolio_id"
+            await self._sync_refused(paper, str(self.settings.get(setting, "") or ""), "execution replay pending")
+            return
         if kind == "identity_refused":
             self._gateway_snapshots.pop(paper, None)
             role = "paper" if paper else "live"
             if broker is not None:
                 broker.caught_up = False
+            self._publish_broker_state()
             await self.journal.append("GatewayIdentityRefused", {"gateway": role, "port": data.get("port")})
             from .desk_alert import escalate
             await escalate(self, f"IBKR {role} login refused",
@@ -582,6 +602,8 @@ class Engine:
             self._gateway_snapshots.pop(paper, None)
             if broker is not None:
                 broker.caught_up = False
+        if kind in ("link_lost", "disconnected", "connected"):
+            self._publish_broker_state()
         if kind == "ready":
             # V1.2 (2026-10-05): the adapter's execution catch-up has run - only NOW does the account level-set (a
             # sync before the replay double-counted every fill made while the gateway was away)
@@ -614,6 +636,7 @@ class Engine:
         # Invalidate before the first await. Each attempt is auditable, but only
         # the first delivered notification per continuous outage should page.
         self._gateway_snapshots.pop(paper, None)
+        self._publish_broker_state()
         role = "paper" if paper else "live"
         if not self._paired:
             role = (self.positions.portfolio(pid) or {}).get("kind", role)
@@ -654,10 +677,12 @@ class Engine:
                 await self._sync_refused(paper, str(self.settings.get(binding, "") or ""), "account sync raised an exception")
                 raise
             if result is None:
-                self._gateway_snapshots.pop(paper, None)
+                if self._gateway_snapshots.pop(paper, None) is not None:
+                    self._publish_broker_state()
             else:
                 self._sync_alerted.discard(paper)
                 self._sync_refusals.pop(paper, None)
+                self._publish_broker_state()
             return result
 
     async def _sync_gateway(self, paper: bool) -> dict | None:
@@ -681,6 +706,10 @@ class Engine:
             # V1.2: a (re)connect's execution catch-up has not finished - the periodic sync waits for it
             return None
         cur = str(self.settings.get("ibkr.paper_cash_currency" if paper else "ibkr.cash_currency", "USD") or "USD")
+        # Do not hold a fill lock while waiting for the broker. Validate the
+        # revision under that lock when the response is ready to commit.
+        revision = self.positions.revision(pid)
+        observed_at = dt.datetime.now(dt.timezone.utc)
         st = await broker.account_state(cash_currency=cur)
         if st is None:
             reason = getattr(broker, "last_sync_refusal", None) or "account summary unavailable"
@@ -745,7 +774,10 @@ class Engine:
         # V1.3 (2026-10-05, review R1 M2): the account-summary cash is a cached subscription (IBKR: ~3 min) while
         # positions are real time - right after a BUY the summary still shows the pre-buy cash. Buys of this book
         # filled AFTER the summary's cash last changed are taken out of what is spendable until it moves.
-        lag = await self._ibkr_unreflected_buys(pid, st.get("cashByCurrency") or {})
+        currencies = st.get("cashByCurrency") or {cur: st["cash"]}
+        lag = await self._ibkr_unreflected_buys(pid, currencies)
+        if lag is None:
+            return await self._sync_refused(paper, pid, "execution ledger unavailable")
         if not matching_account():
             return await self._sync_refused(paper, pid, "account changed during sync")
         if not math.isfinite(lag) or not math.isfinite(spend - lag):
@@ -754,7 +786,13 @@ class Engine:
             spend = max(0.0, spend - lag)
         st = {**st, "spendable": spend, "bookCurrency": book_ccy, "converted": parts,
               **({"unreflectedBuys": round(lag, 2)} if lag > 0 else {})}
-        await self.positions.sync_portfolio_state(pid, cash=spend, positions=st["positions"], source="ibkr")
+        try:
+            await self.positions.sync_portfolio_state(
+                pid, cash=spend, positions=st["positions"], source="ibkr",
+                expected_revision=revision, binding_ok=matching_account)
+        except StalePortfolioSnapshot:
+            reason = "position changed during sync" if matching_account() else "account changed during sync"
+            return await self._sync_refused(paper, pid, reason)
         # W7.1: sale proceeds booked AFTER this instant are unsettled until the next sync reads IBKR's settled cash
         synced = dt.datetime.now(dt.timezone.utc)
         view = {"portfolioId": pid, "account": st.get("account"), "syncedAt": synced.isoformat(),
@@ -764,6 +802,10 @@ class Engine:
         settled = st.get("settledCash") is not None
         if not matching_account():
             return await self._sync_refused(paper, pid, "account changed during level-set")
+        # Only a committed sample may move the unreflected-buy watermark.
+        fingerprint = self._ibkr_cash_fingerprint(currencies)
+        if self._gateway_cash.get(pid, (None,))[0] != fingerprint:
+            self._gateway_cash[pid] = (fingerprint, observed_at)
         self._gateway_snapshots[paper] = (synced, settled, view)
         if pf["kind"] == "paper":
             stops = getattr(broker, "observed_stops", None)
@@ -776,7 +818,6 @@ class Engine:
             self.ibkr_synced_at, self.ibkr_settled_known, self.ibkr_view = synced, settled, view
         key = (round(spend, 2), tuple(sorted((p["symbol"], p["qty"]) for p in st["positions"])))
         if key != self._gateway_sync_keys.get(pid):
-            self._gateway_sync_keys[pid] = key
             await self.journal.append("IbkrAccountSynced", {
                 "portfolioId": pid, "account": st.get("account"), "cash": round(float(st["cash"]), 2),
                 "cashCurrency": cur, "settledCash": st.get("settledCash"), "spendable": round(spend, 2),
@@ -784,9 +825,14 @@ class Engine:
                 **({"unreflectedBuys": st["unreflectedBuys"]} if st.get("unreflectedBuys") else {}),
                 "positions": [{"symbol": p["symbol"], "qty": p["qty"]} for p in st["positions"]]},
                 portfolio_id=pid)
+            self._gateway_sync_keys[pid] = key
         return st
 
-    async def _ibkr_unreflected_buys(self, pid: str, cash_by_currency: dict) -> float:
+    @staticmethod
+    def _ibkr_cash_fingerprint(amounts: dict) -> tuple:
+        return tuple(sorted((str(k).upper(), round(float(v or 0), 2)) for k, v in amounts.items()))
+
+    async def _ibkr_unreflected_buys(self, pid: str, cash_by_currency: dict) -> float | None:
         """V1.3: $ of today's (ET) BUY fills on the IBKR book that the account summary's cash cannot contain yet -
         those filled after the summary's cash rows last CHANGED (first observation = now). Assumption (documented in
         PLATFORM-RULES 2026-10-05): a summary update that changes the cash reflects every fill before it; a buy that
@@ -796,11 +842,8 @@ class Engine:
         from sqlalchemy import select as _sel
 
         from .models import Execution
-        now = dt.datetime.now(dt.timezone.utc)
-        fp = tuple(sorted((str(k).upper(), round(float(v or 0), 2)) for k, v in (cash_by_currency or {}).items()))
         prior, since = self._gateway_cash.get(pid, (None, None))
-        if fp != prior or since is None:
-            self._gateway_cash[pid] = (fp, now)
+        if self._ibkr_cash_fingerprint(cash_by_currency) != prior or since is None:
             return 0.0
         sod = dt.datetime.now(ZoneInfo("America/New_York")).replace(hour=0, minute=0, second=0, microsecond=0)
         try:
@@ -808,9 +851,9 @@ class Engine:
                 rows = (await session.execute(_sel(Execution).where(
                     Execution.portfolio_id == pid, Execution.side == "BUY",
                     Execution.ts > since, Execution.ts >= sod))).scalars().all()
-        except Exception:                                    # noqa: BLE001 - no read, no adjustment (logged)
-            log.debug("unreflected-buys read failed", exc_info=True)
-            return 0.0
+        except Exception:  # noqa: BLE001 - a failed query cannot attest to a zero debit
+            log.warning("Unreflected-buy ledger unavailable. Refusing the account snapshot.")
+            return None
         return sum(abs(float(r.qty or 0) * float(r.price or 0)) + float(r.commission or 0) for r in rows)
 
     async def refresh_market_events(self) -> dict:
@@ -1117,7 +1160,7 @@ class Engine:
                 state = bool(alpaca.connected)
                 if state != last_state:
                     last_state = state
-                    self.bus.publish(topics.SYSTEM, {"kind": "broker", "broker": self.broker_state()})
+                    self._publish_broker_state()
                 now_et = dt.datetime.now(ET)
                 in_hours = now_et.weekday() < 5 and 4 * 60 <= now_et.hour * 60 + now_et.minute < 20 * 60
                 now = _time.time()
@@ -1301,12 +1344,12 @@ class Engine:
             alpaca_connected = bool(getattr(getattr(self.feed, "alpaca", None), "connected", False))
         return {
             "feed": feed_name,
-            "feedConnected": bool(self.feed and self.feed.connected),
+            "feedConnected": bool(getattr(self.feed, "connected", False)),
             "ibkrConnected": bool(self.ibkr and self.ibkr.connected),
             "paperGateway": {"configured": self._paired,
                              "connected": bool(self.paper_ibkr and self.paper_ibkr.connected),
                              "syncedAt": self._gateway_snapshots[True][0].isoformat() if True in self._gateway_snapshots else None},
-            "ibkr": getattr(self, "ibkr_view", None),
+            "ibkr": getattr(self, "ibkr_view", None) if False in self._gateway_snapshots else None,
             "snaptradeConnected": bool(self.snaptrade and self.snaptrade.connected),
             "quoteSource": quote_source,
             "alpacaConnected": alpaca_connected,

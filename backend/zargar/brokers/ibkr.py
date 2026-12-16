@@ -91,6 +91,7 @@ class IBKRBroker(QuoteFeed, Executor):
         self._trades: dict[str, object] = {}       # our order id -> ib trade
         self._last_error: dict[str, str] = {}      # our order id -> last gateway error text
         self._emitted: set[str] = set()            # exec ids emitted by this process
+        self._unconfirmed: set[str] = set()        # reported fills awaiting a successful delivery or dedupe
         self._pending: dict[str, tuple] = {}       # ib execId -> (trade, fill) waiting for its commission
         self._stopping = False
         self._reconnect_task: asyncio.Task | None = None
@@ -258,16 +259,21 @@ class IBKRBroker(QuoteFeed, Executor):
         """Re-bind open orders by orderRef and replay today's executions (deduped)."""
         out = {"openOrders": 0, "replayed": 0}
         if not self.connected:
-            return out
+            return {**out, "ok": False}
+        connection = self._ib
         try:
-            for t in list(self._ib.openTrades() or []):
+            for t in list(connection.openTrades() or []):
                 oid = self._order_id_for(t.order)
                 if oid:
                     self._trades[oid] = t
                     out["openOrders"] += 1
             # bounded (2026-10-05): during IBKR's nightly maintenance a request can simply never answer
-            fills = await asyncio.wait_for(self._ib.reqExecutionsAsync(), timeout=REQUEST_TIMEOUT_S)
-            for f in fills or []:
+            fills = await asyncio.wait_for(connection.reqExecutionsAsync(), timeout=REQUEST_TIMEOUT_S)
+            if fills is None or not self.connected or self._ib is not connection:
+                return {**out, "ok": False}
+            for f in fills:
+                if not self.connected or self._ib is not connection:
+                    return {**out, "ok": False}
                 ref = getattr(getattr(f, "execution", None), "orderRef", None) or None
                 if not ref:
                     continue
@@ -278,6 +284,9 @@ class IBKRBroker(QuoteFeed, Executor):
             out["ok"] = False
         if out["replayed"]:
             await self._notify("caught_up", out)
+        if self._unconfirmed or not self.connected or self._ib is not connection:
+            # An omitted execution is not a positive acknowledgement.
+            out["ok"] = False
         return out
 
     # ------------------------------------------------------------- quotes (opt-in)
@@ -437,7 +446,7 @@ class IBKRBroker(QuoteFeed, Executor):
             return
         ib_id = fill.execution.execId
         if self._commission_of(fill) is not None:
-            asyncio.ensure_future(self._emit_fill(oid, fill))
+            asyncio.ensure_future(self._deliver_callback(oid, fill))
             return
         self._pending[ib_id] = (oid, fill)
         asyncio.ensure_future(self._flush_after(ib_id))
@@ -447,13 +456,24 @@ class IBKRBroker(QuoteFeed, Executor):
         item = self._pending.pop(ib_id, None)
         oid = (item[0] if item else None) or self._order_id_for(trade.order)
         if oid:
-            asyncio.ensure_future(self._emit_fill(oid, fill))
+            asyncio.ensure_future(self._deliver_callback(oid, fill))
 
     async def _flush_after(self, ib_id: str) -> None:
         await asyncio.sleep(COMMISSION_WAIT_S)
         item = self._pending.pop(ib_id, None)
         if item is not None:                       # no commission report in time: emit, commission marked unknown
-            await self._emit_fill(item[0], item[1], commission_unknown=True)
+            await self._deliver_callback(item[0], item[1], commission_unknown=True)
+
+    async def _deliver_callback(self, oid, fill, *, commission_unknown=False) -> None:
+        """A failed callback needs a fresh execution replay before account sync."""
+        try:
+            await self._emit_fill(oid, fill, commission_unknown=commission_unknown)
+        except Exception as exc:  # noqa: BLE001 - the venue callback is a background task
+            log.warning("IBKR fill delivery needs reconciliation (%s)", type(exc).__name__)
+            self.caught_up = False
+            if not self._stopping:
+                self._schedule_catch_up_retry()
+                await self._notify("replay_pending", {})
 
     @staticmethod
     def _commission_of(fill) -> float | None:
@@ -470,16 +490,15 @@ class IBKRBroker(QuoteFeed, Executor):
         xid = exec_id_for(ib_id)
         if xid in self._emitted:
             return False
-        if self.on_report is None:                 # nobody to apply it yet (boot order): leave it for the next catch-up
+        self._unconfirmed.add(xid)
+        if self.on_report is None:  # the early feed connection has no receiver yet
             return False
-        if self._exec_seen is not None:
-            try:
-                if await self._exec_seen(xid):
-                    self._emitted.add(xid)
-                    return False
-            except Exception:  # noqa: BLE001 - a failed lookup must not double-apply: skip, the next catch-up retries
-                log.warning("IBKR exec dedupe lookup failed for %s - not applied now", xid)
-                return False
+        # A lookup exception must propagate to catch_up or _deliver_callback.
+        # Returning False here would incorrectly classify an outage as a duplicate.
+        if self._exec_seen is not None and await self._exec_seen(xid):
+            self._emitted.add(xid)
+            self._unconfirmed.discard(xid)
+            return False
         # Reserve during dispatch. A rolled back execution must be replayable.
         if xid in self._emitted:
             return False
@@ -496,6 +515,7 @@ class IBKRBroker(QuoteFeed, Executor):
         except BaseException:
             self._emitted.discard(xid)
             raise
+        self._unconfirmed.discard(xid)
         return True
 
     def observed_stops(self, account: str) -> list[dict] | None:
@@ -606,16 +626,33 @@ class IBKRBroker(QuoteFeed, Executor):
             log.warning("IBKR summary does not match pinned account")
             return refuse("summary identity mismatch")
         positions = []
-        for p in self._ib.positions() or []:
-            c = p.contract
-            if getattr(c, "secType", "") != "STK":
+        held = self._ib.positions()
+        if held is None:
+            return refuse("invalid position snapshot")
+        symbols = set()
+        for p in held:
+            c = getattr(p, "contract", None)
+            if not getattr(c, "secType", ""):
+                return refuse("invalid position snapshot")
+            if c.secType != "STK":
                 continue
             if getattr(p, "account", None if self.expected_account else account) != account:
                 log.warning("IBKR sync skipped: position and cash belong to different accounts")
                 return refuse("position and cash account mismatch")
-            sym = c.symbol + (".TO" if getattr(c, "primaryExchange", "") == "TSE" else "")
-            positions.append({"symbol": sym, "secType": "STK", "qty": float(p.position),
-                              "avgCost": float(p.avgCost), "currency": getattr(c, "currency", None)})
+            sym = str(getattr(c, "symbol", "") or "").strip().upper()
+            if not sym:
+                return refuse("invalid position snapshot")
+            if getattr(c, "primaryExchange", "") == "TSE" and not sym.endswith(".TO"):
+                sym += ".TO"
+            try:
+                qty, avg = float(p.position), float(p.avgCost)
+            except (AttributeError, ValueError, TypeError, OverflowError):
+                return refuse("invalid position snapshot")
+            if sym in symbols or not math.isfinite(qty) or not math.isfinite(avg):
+                return refuse("invalid position snapshot")
+            symbols.add(sym)
+            positions.append({"symbol": sym, "secType": "STK", "qty": qty,
+                              "avgCost": avg, "currency": getattr(c, "currency", None)})
         cash = by_cur.get(cash_currency.upper(), 0.0)
         return {"account": account, "cash": cash, "settledCash": settled, "cashByCurrency": by_cur,
                 "positions": positions}

@@ -66,6 +66,10 @@ def lane_label(lane: str) -> str:
         return "Scout random"
     if lane in AGENT_LABELS:
         return AGENT_LABELS[lane]
+    if lane == "paper_control":
+        return "Paper screen · simulated comparison"
+    if lane in ("discover_claude", "discover_gpt"):
+        return "Independent discovery · " + ("Claude" if lane == "discover_claude" else "GPT")
     if lane == "paper":
         # PLAN 9.10: the paper-account mirror (desk.PAPER_LANE). 2026-10-29: the 16:30 report crashed on it
         return "Scout paper account"
