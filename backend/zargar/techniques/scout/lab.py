@@ -5,7 +5,7 @@ from sqlalchemy import select, union
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...models import ScoutAgentRun, ScoutCandidate, ScoutEntry, ScoutResearchRun
-from . import lab_skills
+from . import lab_skills, outcomes
 from .lab_metrics import comparison
 from .research_views import research_view
 
@@ -35,10 +35,14 @@ async def report(session: AsyncSession, start: dt.date, end: dt.date, selected: 
         picks = (await session.scalars(select(pick).where(pick.signal_date == chosen, pick.kind == "agent_screen")
                                         .order_by(pick.ticker, pick.id))).all()
         research = replay(dt.date.fromisoformat(chosen), runs, picks)
+    independent = await research_view(session, lo, hi, chosen, enabled)
+    independent["followups"] = await outcomes.followups(session, independent, research)
+    independent["exitStudy"] = await outcomes.exits(session, lo, hi)
+    independent["tipSources"] = await outcomes.tips(session, lo, hi)
     return {"day": chosen, "days": (end - start).days + 1, "start": lo, "end": hi, "sessions": available,
             "modelSessions": model_days,
             "metrics": await comparison(session, lo, hi), "research": research,
-            "independent": await research_view(session, lo, hi, chosen, enabled)}
+            "independent": independent}
 
 
 def replay(day, runs, picks):
@@ -52,7 +56,8 @@ def replay(day, runs, picks):
             notes.append(f"{r.lane.upper()} recorded {r.status}. Coverage may be incomplete.")
         for i, rec in enumerate(lab_skills._items(r.proposals)):
             candidate = lab_skills.evaluate(day, r.lane, f"{r.id}:{i}", rec, r.transcript, r.screen)
-            candidates.append(candidate)
+            # Keep follow-up metadata outside the historic replay digest.
+            candidates.append({**candidate, "decisionCutoff": rec.get("cutoff")})
             receipt = rec.get("lab")
             if not isinstance(receipt, dict):
                 legacy += 1

@@ -442,3 +442,16 @@ receives public indicators in alphabetical order and can suggest other symbols. 
 the question, eligibility result, evidence, decision and simulated outcome for each model.
 Keep discovery results separate from matched paper-control results and actual broker fills.
 See [Scout Lab](LAB.md) for the study design, cost and evidence limits.
+
+### 9.16 Exit and evidence studies · 2026-12-17
+
+The user requested stronger profit protection, earlier recovery and independent research.
+Existing paper orders and broker-held exits retain ownership. A verified stop-only position
+can still be overdue. The Agent view reports both findings, shows the original horizon and
+separates the current mark from the actual stop. Review these alerts before any intervention.
+
+Compare the control against the trailing variant on the same candidate, same entry session
+and equal shares. Treat open pairs as unresolved. An alternative that changes position duration
+can affect a later entry. Track exclusions alongside results. Keep the current strategy gate
+unchanged. The opening move, SPY comparison and Tips source score are research inputs only.
+Do not select a filter using the historical sample and call it validated on the same dates.

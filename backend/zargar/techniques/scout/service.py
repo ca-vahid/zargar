@@ -70,6 +70,8 @@ class ScoutService:
         # P3: analyst lanes, research books, entries, accounting, daily report
         from .desk import ScoutDesk
         self.desk = ScoutDesk(self)
+        from .protection import PaperWatch
+        self.paper_watch = PaperWatch(self.desk)
         from .dossier import DossierDesk
         self.dossier = DossierDesk(self)
         from .agent import AgentDesk             # PLAN section 9: the research agent (simulated books only)
@@ -114,6 +116,7 @@ class ScoutService:
         at = str(self.s("daily_at", "07:00"))
         self.engine.scheduler.register("scout_daily", at, self._scheduled)
         self.desk.start()
+        self.paper_watch.start()
         self.engine.scheduler.register("scout_paper_screen", "07:25", self.paper_selector.scheduled)
         self.agent.start()
         self.engine.scheduler.register("scout_independent", str(self.s("independent_research_at", "08:15")),
@@ -121,6 +124,7 @@ class ScoutService:
 
     async def stop(self) -> None:
         self.engine.scheduler.unregister("scout_daily")
+        await self.paper_watch.stop()
         self.desk.stop()
         self.engine.scheduler.unregister("scout_paper_screen")
         self.agent.stop()

@@ -130,7 +130,9 @@ def build_scout_routes(app, eng, auth, config) -> None:
             reason = "Paper account is not the linked broker account"
         else:
             reason = eng.orders.entry_block(account, "scout") or eng.orders.account_mismatch(pid) or eng.trading_halted(pid) or None
+        from ..techniques.scout.protection import protection
         return {"runs": await svc.agent.runs(limit=20), "scorecard": await svc.agent.scorecard(),
+                "protection": await protection(svc.desk) if not getattr(eng, "read_only_preview", False) else None,
                 "paper": {"lane": paper, "routeWarning": str(reason) if reason else None},
                 "readOnlyPreview": bool(getattr(eng, "read_only_preview", False)),
                 "alertsEnabled": svc.s("alerts_enabled", False) is True,

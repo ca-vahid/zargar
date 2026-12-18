@@ -145,6 +145,29 @@ function PaperAccount({ v, onReload }: { v: ScoutAgentView; onReload: () => void
             {actual?.sessions != null && <span>{actual.sessions} entry sessions since {actual.firstSession}</span>}
             <span>{lane.open} open · {lane.pending ?? 0} pending · {lane.skipped} skipped or unfilled</span>
           </div>
+          {v.protection?.issue && <div className="scout-review" role="status">{v.protection.issue}</div>}
+          {!!v.protection?.positions.length && <section aria-label="Paper exit protection">
+            <h3>Exit protection</h3>
+            <p className="muted">Paper broker observation · {fmtDateTime(v.protection.observedAt)}</p>
+            {v.protection.positions.map(p => <div key={p.ticker} className="scout-review">
+              <div className="scout-paper-line">
+                <strong>{p.ticker}</strong>
+                <span className={p.verified ? "pos" : "neg"}>{p.verified ? "Stop verified" : "Stop unconfirmed"}</span>
+                <span>{p.manager === "released" ? "Broker stop only" : "Manager · " + p.manager}</span>
+              </div>
+              {p.review && <div className="scout-exit-note">{p.review}</div>}
+              <div className="scout-paper-line">
+                <span>Shares {p.brokerQty ?? "—"}</span><span>Mark {money(p.mark)}</span>
+                <span>Stop {money(p.brokerStop)}</span>
+                <span>Distance to stop {money(p.distanceUsd)}</span>
+              </div>
+              <div className="muted">Session {p.sessions ?? "—"} of {p.horizon}
+                {p.targets.length > 0 && <> · Targets {p.targets.map(value => money(value)).join(" / ")}
+                  {p.mark != null && <> · Mark at or above {p.aboveTargets} of {p.targets.length}</>}</>}
+              </div>
+            </div>)}
+            <p className="muted">Distances use the latest available mark. Stop fills can differ. Released holdings have no automatic profit-taking.</p>
+          </section>}
           {!!lane.brokerHeld?.length && <div className="muted">
             Broker stops only · {lane.brokerHeld.map(x => x.ticker + " × " + x.qty + " at " + money(x.price)).join(" · ")}.
             These holdings count toward the position limit. Scout will not replace their stops.

@@ -3305,3 +3305,24 @@ The incident replay fixture stays local. Use synthetic values for tests. The rea
   and daily claim. Persist separate evidence and outcomes. Only supported takes may create
   new model-specific simulation plans. No order, cash or trading authority crosses books.
   See [Scout Lab](techniques/scout/LAB.md) and test_scout_discovery.py.
+
+### 2026-12-17 · Scout fill reconciliation and paper recovery · 0.9.84
+
+* A closed manager with missing exit fills cannot supply a zero profit. For a Scout shadow
+  portfolio, match the exact entry, tagged stop, direction, stock, quantity and fill evidence.
+  Reject overlap, quarantine, cross-book fills and partial or conflicting records. No change
+  to orders, executions, open holdings, paper or live cash. A historical correction requires
+  the digest of the preview in one transaction and records a ScoutShadowReconciled event.
+* Paired paper connections supervise reconnect and execution catch-up independently. A lost
+  upstream IBKR link remains blocked until genuine recovery. A signed-in identity, completed
+  replay and fresh paper observation are required. Paper preflight runs at 07:05 and 09:45 ET.
+  Never close or cancel a broker stop merely because the local manager released the position.
+* The paper watcher checks the broker observation, deadlines and released targets. Its only
+  writes are accounting, deduplicated activity and alert records. Stop-only lots remain
+  in capacity until confirmed exits settle. During the original regular morning window a
+  paper screen plan may wait for a transient outage only before submission. Repeat all
+  price, binding, holdings, protection and risk checks. Never replay an existing order.
+* A separate simulated trailing book shares the candidate, with its own position and orders.
+  Follow-up prices and Tips rankings are descriptive. No model gets trading authority.
+  Only the Alpaca data endpoint receives its data credentials. SEC and news links are
+  evidence only. See [Scout Lab](techniques/scout/LAB.md) for source and measurement limits.

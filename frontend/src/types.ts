@@ -959,6 +959,11 @@ export interface ScoutAgentLaneStats {
 }
 export interface ScoutAgentDiff { diff: number | null; lo: number | null; hi: number | null; sessions: number; nA: number; nB: number }
 export interface ScoutAgentView {
+  protection?: { issue: string | null; observedAt: string | null; positions: {
+    ticker: string; manager: string; verified: boolean; brokerQty: number | null; mark: number | null;
+    brokerStop: number | null; targets: number[]; aboveTargets: number; sessions: number | null;
+    horizon: number; due: boolean; review: string | null; distanceUsd: number | null;
+  }[] } | null;
   readOnlyPreview?: boolean;
   paper?: {lane: ScoutLane | null; routeWarning: string | null};
   limitEnd?: string;

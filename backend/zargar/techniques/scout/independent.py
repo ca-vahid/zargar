@@ -18,13 +18,14 @@ from ...models import ScoutAgentRun, ScoutCandidate, ScoutEntry, ScoutResearchRu
 from . import agent_plan as ap
 from . import agent_tools as at
 from .analyst import cost_usd, rate_for
+from .depth import FACTS, news_host
 from .form4 import ET
 from .lab_skills import plan_fields
 from .research_sources import ResearchSources
 from .selection import DISCOVERY, HORIZON, OPEN, PAPER_SOURCE, eligible, indicators, stage_idea
 
 log = logging.getLogger(__name__)
-VERSION = "independent-v1"
+VERSION = "independent-v2"
 LANES = ("claude", "gpt")
 KINDS = ("filings", "announcements", "reporting")
 MAX_CANDIDATES = 8  # up to 5 original model picks and 3 screen candidates by default
@@ -42,7 +43,12 @@ Use simple topical words like earnings, guidance, sales, margins, demand, regula
 Use the next round to investigate contradictions, supply missing evidence, or read an SEC document.
 Return one verdict per ticker. 'take' keeps the original simulated idea; 'pass' stays in cash.
 Cite exact supporting excerpts from at least two distinct dated sources, including an issuer
-filing or announcement and news reporting. Headlines only establish what was reported.
+filing or announcement and independent news reporting. A quarterly series is issuer evidence.
+For each ticker quote BOTH source types even when abstaining if evidence is relevant. Article
+passages are opened reporting. A Google News headline is quotable as a dated report without
+opening it, but supports only the headline and cannot substitute for detailed financials.
+Do not compare incompatible metrics, infer missing quarters, or assume that a press release
+is independent coverage. Weigh the evidence against the fixed price, stop, horizon and targets.
 Give the thesis, strongest opposing evidence, and a concrete condition that would change your view.
 If evidence is missing, stale, contradictory or weak, mark 'uncertain'. Never fabricate facts,
 use later events, or interpret an unavailable search as evidence that nothing happened.
@@ -86,7 +92,13 @@ def _valid_source(item, kind, cutoff):
         url = urlsplit(item["url"])
         date = dt.datetime.fromisoformat(item["publishedAt"])
         host = "news.google.com" if kind == "reporting" else "www.sec.gov"
-        return (url.scheme == "https" and url.netloc == host and not url.fragment
+        permitted = url.netloc == host
+        if item.get("format") == "article":
+            permitted = kind == "reporting" and item.get("opened") is True and bool(news_host(item["url"]))
+        if item.get("format") == "quarterly":
+            permitted = kind == "filings" and item.get("opened") is True and bool(
+                re.fullmatch(re.escape(FACTS) + r"\d{10}\.json", item["url"]))
+        return (url.scheme == "https" and permitted and not url.fragment
                 and date.utcoffset() is not None and date <= cutoff and _text(item["text"])
                 and _text(item["title"]) and _text(item["publisher"]))
     except (ValueError, TypeError, KeyError):
@@ -130,7 +142,7 @@ def assess(shortlist, raw, sources):
             fields["thesis"] = "Missing or ambiguous decision. Review the source coverage."
         elif verdict != "uncertain" and groups != {"issuer", "news"}:
             verdict = "uncertain"
-            fields["thesis"] = "Evidence incomplete. A matching issuer excerpt and independent headline are required."
+            fields["thesis"] = "Evidence incomplete. Both an issuer excerpt and independent reporting must match."
         out.append({"ticker": ticker, **fields, "verdict": verdict, "citations": list(quoted), "quotes": quoted})
     return out
 
@@ -222,7 +234,8 @@ class Reviewer:
         if read:
             old = next((s for s in existing.values() if s["id"] == query
                         and s["kind"] != "reporting" and not s.get("opened")), None)
-            if not old or any(s["opened"] for s in existing.values()):
+            if not old or sum(s["opened"] and s["kind"] != "reporting" and s.get("format") != "quarterly"
+                              for s in existing.values()) >= 2:
                 return
             kind = old["kind"]
             result = await self.reader.read(dict(old))
@@ -240,7 +253,8 @@ class Reviewer:
             elif item["url"] not in existing:
                 if len(self.sources) >= MAX_SOURCES:
                     continue
-                source = {**item, "ticker": ticker, "id": f"S{len(self.sources) + 1}", "kind": kind, "opened": False}
+                source = {**item, "ticker": ticker, "id": f"S{len(self.sources) + 1}", "kind": kind,
+                          "opened": item.get("format") == "article" and item.get("opened") is True}
                 self.sources.append(source)
                 existing[source["url"]] = source
             count += 1
@@ -253,7 +267,8 @@ class Reviewer:
         """First turn is blind to both the paper selections and the other model's answers."""
         task = ("Nominate zero to two different US company tickers worth independent research. "
                 "You may propose symbols outside this alphabetical list. Never assume a current price or event. "
-                "For each name give a specific question that public evidence could disprove. "
+                "Ask a falsifiable question about a documented catalyst or reported quarterly revenue or margin. "
+                "Keep it answerable from SEC filings, GAAP series and dated reporting. Avoid obscure custom KPIs. "
                 "This is discovery only. Return an empty ideas list when appropriate.")
         response = await self._ask("nominate", task, {"asOf": self.cutoff.isoformat(), "universe": universe},
                                    NOMINATE)
@@ -284,7 +299,8 @@ class Reviewer:
             task = ("Choose topical searches for each ticker. Use filings or announcements plus reporting. "
                     "Return up to two searches per ticker." if not turn else
                     "Select a relevant issuer document per ticker to open with kind read and query set to its "
-                    "source ID. You can also follow up with another topical search. Never supply a URL.")
+                    "source ID. Request a second filing when necessary. Article and quarterly passages are already "
+                    "open. You can also follow up with another topical search. Never supply a URL.")
             response = await self._ask("investigate", task, context(), SEARCH)
             requests = _items(response.get("requests"))
             if not requests and not turn:
@@ -299,7 +315,9 @@ class Reviewer:
                     continue
                 if turn and k != "read":
                     # Keep room for at least one document read for each issuer.
-                    remaining = sum(not any(s["ticker"] == x and s["opened"] for s in self.sources) for x in names)
+                    remaining = sum(not any(s["ticker"] == x and s["kind"] != "reporting"
+                                            and s.get("format") != "quarterly" and s["opened"]
+                                            for s in self.sources) for x in names)
                     if len(self.searches) + remaining >= MAX_CALLS:
                         continue
                 if len(self.searches) >= MAX_CALLS:
@@ -322,9 +340,24 @@ class Reviewer:
                         await self._lookup(t, "filings", "")
                     if "reporting" not in kinds and len(self.searches) + len(names) < MAX_CALLS:
                         await self._lookup(t, "reporting", "")
+                # The ordinary five-name session reserves a read per issuer first.
+                if callable(getattr(self.reader, "financials", None)):
+                    for t in sorted(names):
+                        if len(self.searches) + len(names) >= MAX_CALLS or len(self.sources) >= MAX_SOURCES:
+                            break
+                        self._check_budget()
+                        item = await self.reader.financials(t)
+                        ok = bool(item and _valid_source(item, "filings", self.cutoff))
+                        if ok:
+                            self.sources.append({**item, "ticker": t, "kind": "filings",
+                                                 "id": f"S{len(self.sources)+1}"})
+                        self.searches.append({"ticker": t, "kind": "filings", "query": "quarterly financials",
+                                              "operation": "facts", "status": "ok" if ok else "unavailable",
+                                              "count": int(ok)})
         # Prefer the selected document. If it failed, try the next distinct filing.
         for t in sorted(names):
-            issuer = [s for s in self.sources if s["ticker"] == t and s["kind"] != "reporting"]
+            issuer = [s for s in self.sources if s["ticker"] == t and s["kind"] != "reporting"
+                      and s.get("format") != "quarterly"]
             for src in issuer:
                 if any(s["opened"] for s in issuer) or len(self.searches) >= MAX_CALLS:
                     break
@@ -333,8 +366,10 @@ class Reviewer:
                     break
                 if src["id"] not in attempted:
                     await self._lookup(t, "read", src["id"])
-        decision = await self._ask("record_assessment", "Assess every ticker now. Cite only verbatim text from "
-                                   "a document with opened=true and reporting for that ticker. Include source IDs.",
+        decision = await self._ask("record_assessment", "Assess every ticker. Cite exact 12-180 character substrings "
+                                   "of the text field with distinct IDs for both an opened issuer source and reporting. "
+                                   "An unopened reporting headline is valid only for its literal claim. If uncertain "
+                                   "say exactly what was missing. No invented numbers or inferred updates.",
                                    context(), VERDICT)
         if not _items(decision.get("decisions")):
             raise ResearchError("invalid_response")
@@ -554,7 +589,8 @@ class IndependentResearch:
                         decisions = all_results[:len(shortlist)]
                     if self.clock() >= deadline:
                         status, reason, decisions = "incomplete", "after_cutoff", []
-                    elif not self.enabled():
+                    elif (not self.enabled() or self.svc.s(f"agent_{lane}_enabled", True) is not True
+                          or (pool is not None and self.svc.s("discovery_enabled", False) is not True)):
                         status, reason, decisions = "incomplete", "disabled", []
                     else:
                         status, reason = "complete", None

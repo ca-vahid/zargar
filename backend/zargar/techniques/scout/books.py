@@ -66,6 +66,8 @@ def lane_label(lane: str) -> str:
         return "Scout random"
     if lane in AGENT_LABELS:
         return AGENT_LABELS[lane]
+    if lane == "paper_trail":
+        return "Paper screen · simulated trailing stop"
     if lane == "paper_control":
         return "Paper screen · simulated comparison"
     if lane in ("discover_claude", "discover_gpt"):

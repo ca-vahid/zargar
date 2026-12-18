@@ -38,7 +38,8 @@ from . import analyst as an
 from . import books as bk
 from . import entry as er
 from .form4 import ET
-from .selection import CONTROL, DISCOVERY, PAPER_SOURCE, SIM_ONLY, WORKING
+from .selection import CONTROL, DISCOVERY, PAPER_SOURCE, SIM_ONLY, TRAIL, WORKING
+from .protection import link_issue, policy_variant, retryable
 from .gates import overall
 from .screens import S1_KIND, S1_UNCLASSIFIED_KIND, S2_KIND, add_sessions
 
@@ -90,6 +91,7 @@ class ScoutDesk:
         self._budget_stopped: dict[tuple[str, str], bool] = {}
         self.fill_poll_s = 0.25
         self._entry_lock = asyncio.Lock()
+        self._sync_lock = asyncio.Lock()
         self._paper_alert = None
 
     def s(self, key, default=None):
@@ -107,6 +109,7 @@ class ScoutDesk:
         rule = self.rule()
         regular = set(rule.slots())
         limits = replace(rule, end=str(self.s("agent_limit_end", "15:30"))).slots()
+        sch.register("scout_paper_preflight", "07:05", self.paper_check)
         sch.register("scout_paper_check", "09:45", self.paper_check)
         for slot in sorted(regular.union(limits)):
             prefix = "scout_entry_" if slot in regular else "scout_limit_"
@@ -116,7 +119,7 @@ class ScoutDesk:
     def stop(self) -> None:
         sch = self.engine.scheduler
         for name in [j["name"] for j in sch.status()]:
-            if name.startswith(("scout_entry_", "scout_limit_")) or name in ("scout_verdicts", "scout_report", "scout_paper_check"):
+            if name.startswith(("scout_entry_", "scout_limit_")) or name in ("scout_verdicts", "scout_report", "scout_paper_check", "scout_paper_preflight"):
                 sch.unregister(name)
 
     def _on(self) -> bool:
@@ -135,10 +138,15 @@ class ScoutDesk:
             return {"skipped": "paper off or outside session"}
         pid = self.s("paper_portfolio_id", "")
         book = self.engine.positions.portfolio(pid) if pid else None
+        await self.sync_entries()
+        issue = link_issue(self.engine, pid)
         async with self.engine.sf() as session:
             pending = await self._paper_unresolved(session, protected={})
-        if pending:
-            reason = "Paper entries blocked. Review the outstanding positions and orders."
+            names = sorted(await session.scalars(select(ScoutEntry.ticker).where(ScoutEntry.id.in_(pending)))) if pending else []
+        if issue:
+            reason = issue + (". Verify " + ", ".join(names) if names else "")
+        elif pending:
+            reason = "Paper entries blocked. Verify holdings and working stops for " + ", ".join(names)
         elif not book or book.get("kind") != "paper":
             reason = "Check the designated paper account."
         elif self.engine.orders.entry_block(book, TECHNIQUE_ID) or self.engine.orders.account_mismatch(pid):
@@ -168,6 +176,7 @@ class ScoutDesk:
                 return {"skipped": "superseded entry slot"}
             if minute >= mcal.session_close_minutes(now.date()):
                 return {"skipped": "market closed"}
+            await self.sync_entries()
             return await self.attempt_entries(now, limits_only=er._minutes(slot) > er._minutes(rule.end))
 
     async def _sched_report(self):
@@ -549,6 +558,23 @@ class ScoutDesk:
                 action, why = er.RETRY, f"{why} - carried to the next session"
             if action == er.WAIT:
                 continue
+            # Only defer before the order path. Once submitted, a plan is never retried here.
+            if is_paper and action == er.ENTER and len(es) == 1 and (es[0].config or {}).get("source") == PAPER_SOURCE:
+                row = es[0]
+                data = row.config or {}
+                pid = self.s("paper_portfolio_id", "")
+                issue = link_issue(self.engine, pid)
+                if data.get("paperBinding") != pid or row.order_id or row.position_id:
+                    action, why = er.SKIP, "refused: changed binding or prior submission"
+                elif issue and retryable(row, now, rule, q):
+                    action, why = er.RETRY, "paper_wait: " + issue
+                elif issue:
+                    action, why = er.SKIP, "paper_unavailable: " + issue
+                elif any(str(a.get("reason", "")).startswith("paper_wait:") for a in row.attempts or []):
+                    stamp = (q or {}).get("ts")
+                    if (type(stamp) not in (int, float) or not 0 <= now.timestamp()*1000 - stamp <= 120000):
+                        action = er.RETRY if retryable(row, now, rule, q) else er.SKIP
+                        why = "paper_wait: require a fresh two-sided quote"
             att = {"at": now.isoformat(), "bid": (q or {}).get("bid"), "ask": (q or {}).get("ask"),
                    "spreadPct": None if sp is None else round(sp, 4), "action": action, "reason": why}
             await self.engine.journal.append(ev.SCOUT_ENTRY_ATTEMPT, {
@@ -557,6 +583,8 @@ class ScoutDesk:
             for e in es:
                 await self._update_entry(e.id, attempts=[*(e.attempts or []), att])
             if action == er.RETRY:
+                if why.startswith("paper_wait:"):
+                    await self._update_entry(es[0].id, reason=why)
                 out["retry"] += 1
                 continue
             if action == er.SKIP:
@@ -713,7 +741,7 @@ class ScoutDesk:
             return await self._finish(eid, status="skipped", code="refused", reason="Research route mismatch")
         if lane in SIM_ONLY or cfg.get("source") == PAPER_SOURCE:
             async with self.engine.sf() as session:
-                expected = PAPER_SOURCE if lane == CONTROL or paper else lane
+                expected = PAPER_SOURCE if lane in (CONTROL, TRAIL) or paper else lane
                 candidate = await session.get(ScoutCandidate, cid)
                 if (candidate is None or candidate.kind != expected or candidate.ticker != ticker
                         or not plan or cfg.get("study") != "separate-v1" or (lane in SIM_ONLY and cfg.get("paperBinding"))):
@@ -728,6 +756,8 @@ class ScoutDesk:
                 return await self._finish(eid, status="skipped", code="refused",
                                           reason="refused: the paper route is off or the book is not a paper book")
             if cfg.get("source") == PAPER_SOURCE:
+                if e.status != "pending" or e.order_id or e.position_id:
+                    return "unfilled"
                 if self.s("paper_selection", "mirror") != "independent" or pid != cfg.get("paperBinding"):
                     return await self._finish(eid, status="skipped", code="refused",
                                               reason="Paper selection mode or binding changed")
@@ -850,6 +880,8 @@ class ScoutDesk:
             stop = round(float(plan["stop"]), 2)
             targets = [float(t) for t in plan.get("targets") or [] if float(t) > fill]
             policy = ap.policy(plan, stop=stop, targets=targets)
+            if lane == TRAIL:
+                policy = policy_variant(policy, plan, fq, fill)
         else:
             stop = round(fill - float(self.s("stop_atr_mult", 2.0)) * a, 2)
             policy = {"timeframe": "1d", "stop": {"kind": "fixed", "price": stop},
@@ -953,12 +985,17 @@ class ScoutDesk:
             e.status, e.exit_price, e.exit_ts, e.exit_reason = "closed", proceeds/e.qty, closed, reason
             e.gross_pnl, e.fees, e.net_pnl, e.orders_filled = proceeds-cost, fees, proceeds-cost-fees, 2
             e.reason = reason
+            e.updated_at = p.updated_at = utcnow()
             s.add(Event(type=ev.SCOUT_ENTRY, aggregate_type="scout", aggregate_id=e.candidate_id,
                         portfolio_id=pid, payload=dict(technique=TECHNIQUE_ID, id=e.id, book=e.book, ticker=e.ticker,
                         stage="closed", code="broker_stop", reason=reason, positionId=p.id, orderId=stop.id)))
             return True
 
     async def sync_entries(self) -> int:
+        async with self._sync_lock:
+            return await self._sync_entries()
+
+    async def _sync_entries(self) -> int:
         """Entered rows whose managed position closed: exit price, gross/net P&L (after $1 per filled order;
         the half spread is embodied in the ask/bid fills and reported apart, never charged twice)."""
         async with self.engine.sf() as s:
@@ -982,9 +1019,16 @@ class ScoutDesk:
             st = p.state or {}
             exits = [x for x in st.get("exits") or [] if float(x.get("filledQty") or 0) > 0]
             qty = sum(float(x["filledQty"]) for x in exits)
-            if e.book == PAPER_LANE and (not e.qty or not math.isclose(qty, e.qty)
-                                         or any(not x.get("price") for x in exits)):
-                continue  # A manager status alone does not establish a paper exit.
+            if (not e.qty or not math.isclose(qty, e.qty)
+                    or any(not x.get("price") for x in exits)):
+                # The simulator can deliver the protective order before the manager sees
+                # the sale. A zero holding does not establish the exit price or profit.
+                if e.book != PAPER_LANE:
+                    from .accounting import reconcile_shadow
+                    async with self.engine.sf() as session, session.begin():
+                        if await reconcile_shadow(session, e.id, fee, commit_changes=True):
+                            n += 1
+                continue
             px = (sum(float(x["filledQty"]) * float(x.get("price") or 0) for x in exits) / qty) if qty else None
             gross = float(st.get("realizedPnl") or 0.0)
             orders = 1 + len(exits)

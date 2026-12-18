@@ -55,7 +55,7 @@ export interface IndependentRun {
   toolCalls: number;
   sources: {
     id: string; ticker: string; kind: "filings" | "announcements" | "reporting";
-    title: string; publisher: string; url: string | null; publishedAt: string | null;
+    title: string; publisher: string; url: string | null; publishedAt: string | null; format?: string; opened?: boolean;
   }[];
   searches: { ticker: string; kind: string; status: string; count: number }[];
 }
@@ -94,6 +94,10 @@ export interface ResearchStats {
 }
 
 export interface IndependentResearch {
+  followups?: { lane: string; ticker: string; verdict: string; timely: boolean; openingPct: number | null;
+    marketPct: number | null; returns: (number | null)[]; benchmark: (number | null)[] }[];
+  exitStudy?: { matched: number; unresolved: number; excluded: number; baseline: number | null; trailing: number | null };
+  tipSources?: { source: string; book: string; closed: number; days: number; meanPct: number; score: number | null }[];
   enabled: boolean;
   discoveryEnabled?: boolean;
   paperSelection?: "independent" | "mirror";

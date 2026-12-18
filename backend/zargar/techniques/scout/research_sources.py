@@ -138,6 +138,8 @@ class ResearchSources:
             raise ValueError("A timezone-aware research cutoff is required")
         self.cutoff = cutoff.astimezone(dt.UTC)
         self._transport = transport
+        self._config = getattr(getattr(svc, "engine", None), "config", None)
+        self._news_cache = {}
         self._ua = str(svc.s("edgar_user_agent", DEFAULT_UA))
         self._gap = 1 / min(4, max(0.1, float(svc.s("edgar_max_rps", 4))))
         self._requests = 0
@@ -251,7 +253,33 @@ class ResearchSources:
             self._allowed[item["url"]] = (item.copy(), terms)
         return result
 
+    async def financials(self, ticker: str):
+        """Issuer data from a pinned SEC endpoint. It shares the HTTP budget."""
+        from .depth import FACTS, quarterly_facts
+        if not re.fullmatch(r"[A-Z]{1,6}(?:[.-][A-Z])?", ticker):
+            return None
+        try:
+            async with asyncio.timeout(10):
+                issuer = await self._issuer(ticker)
+                if not issuer:
+                    return None
+                cik = issuer[0]
+                data = json.loads(await self._get(FACTS + cik.zfill(10) + ".json", limit=18_000_000))
+                return quarterly_facts(data, cik, ticker, self.cutoff)
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError, TimeoutError,
+                RecursionError, OverflowError):
+            return None
+
     async def _reporting(self, ticker: str, terms: tuple[str, ...]) -> dict:
+        from .depth import articles
+        if self._companies is None and getattr(self._config, "alpaca_key_id", None):
+            try:
+                await self._issuer(ticker)
+            except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+                pass
+        coverage = await articles(self, ticker, terms)
+        if coverage:
+            return {"status": "ok", "items": coverage}
         try:
             issuer = await self._issuer(ticker)
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):

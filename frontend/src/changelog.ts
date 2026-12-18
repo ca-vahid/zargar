@@ -4,7 +4,7 @@
 // commit log); every release bumps APP_VERSION here AND in package.json,
 // backend/zargar/__init__.py and backend/pyproject.toml.
 
-export const APP_VERSION = "0.9.83";
+export const APP_VERSION = "0.9.84";
 
 export type ChangeTag = "major" | "new" | "improved" | "fixed" | "security";
 
@@ -17,6 +17,12 @@ export interface Release {
 }
 
 export const CHANGELOG: Release[] = [
+  {version:"0.9.84",date:"2026-12-17",title:"Scout exits, evidence and recovery",items:[
+    {tag:"fixed",text:"Scout matches simulator stop sales against executions and checks paper settlements throughout the session."},
+    {tag:"improved",text:"Paper checks the Gateway before screening and can reconsider unsent plans within the morning entry window."},
+    {tag:"new",text:"See broker stops, released positions and overdue exits. Compare a trailing stop with the standard plan in simulation."},
+    {tag:"new",text:"Independent reviews use quarterly figures, multiple filings and dated news excerpts where available. The Lab tracks passed ideas and simulated Tips sources."},
+  ]},
   {version:"0.9.83",date:"2026-12-15",title:"Independent paper selection and model discovery",items:[
     {tag:"new",text:"Scout can rank stocks using paper holdings and orders alone. The simulator keeps its own list."},
     {tag:"new",text:"Claude and GPT can each find and research two stocks beyond the screen. Track their simulated trades separately in Research lab."},

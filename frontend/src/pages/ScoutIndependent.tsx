@@ -38,6 +38,8 @@ function SourceLink({ source }: { source: IndependentRun["sources"][number] }) {
   return <>
     {link ? <a href={link.href} target="_blank" rel="noopener noreferrer">{source.title} ↗</a> : <span>{source.title}</span>}
     <p>{source.publisher} · {dateET(source.publishedAt)} · {source.kind}
+      {source.format === "article" ? " · Article excerpt" : source.format === "quarterly" ? " · SEC quarterly series"
+        : source.kind === "reporting" ? " · Headline only" : source.opened ? " · Filing excerpt" : ""}
       {link ? " · " + link.hostname : " · Link unavailable"}</p>
   </>;
 }
@@ -202,6 +204,48 @@ function PolicyResult({ lane, stats: s }: { lane: ResearchLane; stats: ResearchS
   );
 }
 
+function StudyResults({ data }: { data: IndependentResearch }) {
+  const [period, setPeriod] = useState(0);
+  const exits = data.exitStudy;
+  const pct = (n: number | null | undefined) => n == null ? "—" : (n > 0 ? "+" : "") + n.toFixed(2) + "%";
+  const dollars = (n: number | null) => n == null ? "—" : (n < 0 ? "−$" : "$") + Math.abs(n).toFixed(2);
+  return <>
+    {!!data.followups?.length && <section className="panel panel-body" aria-label="Idea follow-up">
+      <div className="lab-row">
+        <h3>What happened after the decision?</h3>
+        <label>Measure through <select aria-label="Follow-up period" value={period} onChange={e => setPeriod(Number(e.target.value))}>
+          <option value={0}>Session 1</option><option value={1}>Session 5</option><option value={2}>Session 10</option>
+        </select></label>
+      </div>
+      <p>Price moves from 10 AM ET to the last minute of the selected session, before costs. Includes ideas the models declined. Missing bars or late decisions show a dash.</p>
+      {data.followups.map(f => <div className="lab-row" key={f.lane + f.ticker}>
+        <div><b>{f.ticker}</b> · {f.lane.replace("claude", "Claude").replace("gpt", "GPT")} · {f.verdict}
+          <p>First 30 minutes · {pct(f.openingPct)} · SPY {pct(f.marketPct)}</p></div>
+        <div><b>{pct(f.returns[period])}</b> · SPY {pct(f.benchmark[period])}</div>
+      </div>)}
+    </section>}
+    {exits && <section className="panel panel-body" aria-label="Exit comparison">
+      <h3>Trailing stop experiment · simulation</h3>
+      <p>After a gain of one initial risk unit, the alternative tracks the high by that distance. One-share positions exit at the first target. Both versions keep the original time limit.</p>
+      <dl className="lab-pairs">
+        <div><dt>Standard net</dt><dd>{dollars(exits.baseline)}</dd></div>
+        <div><dt>Trailing net</dt><dd>{dollars(exits.trailing)}</dd></div>
+        <div><dt>Matched exits</dt><dd>{exits.matched}</dd></div>
+      </dl>
+      <p>{exits.unresolved} unresolved · {exits.excluded} excluded · Only closed pairs with equal shares and same-session entries count.</p>
+    </section>}
+    {!!data.tipSources?.length && <section className="panel panel-body" aria-label="Tips source comparison">
+      <h3>Tips sources · simulated stocks</h3>
+      <p>Complete long stock trades, with $1 per filled order. Score divides average entry-day return by its daily variation. At least 10 trades across 5 entry days are required. Options and incomplete trades are excluded.</p>
+      {data.tipSources.map((t,i) => <div className="lab-row" key={i}>
+        <div style={{overflowWrap:"anywhere",minWidth:0}}><b>{t.source}</b> · {t.book}
+          <p>{t.closed} closed · {t.days} entry days</p></div>
+        <div>Mean {pct(t.meanPct)} · Score {t.score == null ? "—" : t.score.toFixed(2)}</div>
+      </div>)}
+    </section>}
+  </>;
+}
+
 export function IndependentTab({ research }: { research?: IndependentResearch }) {
   if (!research) return <div className="panel">
     <EmptyState art={false} title="Independent research unavailable" hint="This server returned no independent research data." />
@@ -234,6 +278,7 @@ export function IndependentTab({ research }: { research?: IndependentResearch })
       <div className="lab-review-grid">
         {lanes.map(lane => <PolicyResult key={lane} lane={lane} stats={cohort.lanes[lane]} />)}
       </div>
+      <StudyResults data={research} />
       {!!research.notes.length && <div className="panel panel-body">
         <h3>Coverage and limitations</h3>
         <ul>{research.notes.map((note, i) => <li key={i}>{note}</li>)}</ul>

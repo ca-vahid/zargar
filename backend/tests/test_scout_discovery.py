@@ -14,7 +14,7 @@ from zargar.techniques.scout import agent_plan
 from zargar.techniques.scout.independent import freeze
 from zargar.techniques.scout.lab_metrics import comparison
 from zargar.techniques.scout.research_views import research_view
-from zargar.techniques.scout.selection import CONTROL, DISCOVERY, PAPER_SOURCE, PaperSelector
+from zargar.techniques.scout.selection import CONTROL, DISCOVERY, PAPER_SOURCE, TRAIL, PaperSelector
 from zargar.techniques.scout.service import ScoutService
 
 from .test_scout_agent import trend_bars
@@ -59,7 +59,7 @@ async def test_paper_picks_simulator_holds_and_omits_paper_reservations(paired, 
     assert b["already"] and a["excluded"] == ["BBB", "CCC", "DDD"]
     async with engine.sf() as s:
         rows = list(await s.scalars(select(ScoutEntry).where(ScoutEntry.entry_date == DAY)))
-        assert len(rows) == 6 and {row.book for row in rows} == {CONTROL, "paper"}
+        assert len(rows) == 9 and {row.book for row in rows} == {CONTROL, TRAIL, "paper"}
         assert all((row.book == "paper") == row.config["paper"] for row in rows)
         assert [(r["ticker"], r["rank"]) for r in await freeze(s, DAY)] == [("AAA", 1), ("EEE", 5), ("FFF", 6)]
         assert (await comparison(s, DAY, DAY))["paperBySource"][PAPER_SOURCE]["plans"] == 3
@@ -112,7 +112,7 @@ async def test_paper_and_control_execute_separately_with_original_limits(paired,
     assert [o.symbol for o in paper] == ["AAA", "BBB", "CCC"]
     assert all(o.qty * o.limit_price <= 700 and o.qty * (o.limit_price - 96) <= 100 for o in paper)
     assert all(engine.positions.portfolio(o.portfolio_id)["kind"] == "shadow" for o in calls if o not in paper)
-    assert len(calls) == 6
+    assert len(calls) == 9
     async with engine.sf() as s:
         assert not list(await s.scalars(select(Order)))
 

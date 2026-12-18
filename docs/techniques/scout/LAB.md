@@ -180,3 +180,32 @@ settings change on rollback.
 The separate browser and backend regression fixtures use synthetic data. Real credentials,
 network availability, provider-specific model compatibility and paid execution must be verified
 independently before treating the study as operational.
+
+## Deeper reviews and execution comparisons · 0.9.84
+
+* Independent v2 can open two different filing excerpts per ticker. It reads
+  [SEC Company Facts](https://www.sec.gov/search-filings/edgar-application-programming-interfaces)
+  for historical USD income statement flows with three-month durations. A filing without
+  a time becomes usable the following day. A missing fourth quarter stays missing. The
+  model receives period end dates, distinct metric names and available values.
+* The [Alpaca news feed](https://docs.alpaca.markets/us/reference/news-3) can supply article bodies.
+  Keep a bounded excerpt after publisher, symbol, issuer, date and last-update checks. Never
+  follow publisher links, send portfolio information, or load a URL supplied by a model.
+  Google News remains a headline-only fallback. Both issuer and independent reporting
+  quotes must match the stored words before a firm assessment counts. Provider access and
+  available sources vary. The total paid estimate and per-model limits are unchanged.
+* The selected session follows passed and uncertain nominations, standard proposals and
+  paper ideas using stored exchange-labelled minute prices. Compare the 10:00 ET open to
+  the last regular minute of sessions one, five and ten. The first 30 minutes use 09:30
+  through 09:59 ET. A missing mark or late model decision cannot produce a trade return.
+  These are gross price changes and include no assumed trades, fees or stop executions.
+* For each new paper screen candidate, an extra simulator book starts trailing by one
+  initial risk unit once that gain is reached. It keeps the original time cutoff and the
+  existing staged exit for multi-share lots. A single share exits at the first target.
+  The original control remains unchanged. Compare net results only on closed matched pairs.
+* The Tips panel follows active USD stock simulations, separated by source and entry method.
+  It excludes mixed-attribution, carried-in and unfinished cycles. Each completed cycle
+  uses proceeds less purchase cost and a modeled dollar per filled order. The score is the
+  mean of per-entry-day average returns divided by their sample standard deviation. Rank
+  only after ten cycles on five days and positive dispersion. Do not infer an option result,
+  a live return or a reliable edge from this descriptive ranking.

@@ -41,6 +41,10 @@ function independentReport(day, start, end) {
     ], window: { start, end, plans: 1, daysWithShortlist: 1, lanes: { claude: blank, gpt: blank } }, notes: [] };
   }
   return { enabled: false, day, sessions: [end, "2026-12-09"], discoveryEnabled: true, paperSelection: "independent",
+    followups: empty ? [] : [{lane:"claude discovery",ticker:"ALFA",verdict:"uncertain",timely:true,
+      openingPct:0.62,marketPct:-0.14,returns:[1,2.5,null],benchmark:[0.5,0.85,null]}],
+    exitStudy: {matched:3,unresolved:2,excluded:1,baseline:4.5,trailing:5.6},
+    tipSources: [{source:"Fictional research feed for long term growth",book:"immediate",closed:8,days:5,meanPct:0.2,score:null}],
     discovery: {
       claude: { nominated: 1, supported: 1, filled: 1, closed: 1, meanR: 0.64,
         ideas: empty ? [] : [{ ...pick, question: "Will renewals persist?", overlap: true }] },
@@ -201,6 +205,16 @@ export async function checkLab({ page, base, screenshot }) {
     await claude.evaluate(node => node.scrollIntoView({ block: "start" }));
     await shot("lab-independent-evidence");
   }
+  const outcomes = lab.getByRole("region", { name: "Idea follow-up" });
+  await outcomes.getByLabel("Follow-up period").selectOption("1");
+  await outcomes.getByText("+2.50%", { exact:true }).waitFor();
+  await outcomes.evaluate(node=>node.scrollIntoView({block:"start"}));
+  await shot("followups");
+  await lab.getByRole("region",{name:"Exit comparison"}).getByText("$5.60").waitFor();
+  const tipsPanel = lab.getByRole("region",{name:"Tips source comparison"});
+  await tipsPanel.getByText(/Fictional research/).waitFor();
+  await tipsPanel.evaluate(node=>node.scrollIntoView({block:"center"}));
+  await shot("tip-sources");
   const cohort = lab.getByRole("region", { name: "Claude matched outcomes" });
   await cohort.getByText("+0.620R", { exact: true }).waitFor();
   await cohort.getByText("+0.320R", { exact: true }).waitFor();

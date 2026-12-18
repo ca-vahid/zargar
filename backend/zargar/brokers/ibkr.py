@@ -161,6 +161,9 @@ class IBKRBroker(QuoteFeed, Executor):
                     self._identity_refused = await self._notify("identity_refused", {"port": self._port})
                 raise
             self._identity_refused = False
+        if self._stopping:
+            ib.disconnect()
+            return
         self._ib = ib
         self._trades.clear()
         self._cancel_requested.clear()
@@ -199,7 +202,7 @@ class IBKRBroker(QuoteFeed, Executor):
         async def _retry() -> None:
             while not self._stopping and self.connected and not self.caught_up:
                 await asyncio.sleep(every_s)
-                if self._stopping or not self.connected:
+                if self._stopping or not self.connected or self.caught_up:
                     return
                 out = await self.catch_up()
                 if (out or {}).get("ok") is not False:
@@ -208,6 +211,26 @@ class IBKRBroker(QuoteFeed, Executor):
                     await self._notify("ready", {"replayed": int((out or {}).get("replayed") or 0)})
                     return
         self._catch_up_task = asyncio.ensure_future(_retry())
+
+    def recover_paper(self) -> str:
+        """Supervise the pinned paper API only. Never treat a TCP socket as server proof."""
+        if self._stopping or not self.bound_portfolio or not self.expected_account.upper().startswith("DU"):
+            return "inactive"
+        if self._ib is None or not self._ib.isConnected():
+            self.caught_up = False
+            self._schedule_reconnect()
+            return "reconnecting"
+        if getattr(self, "_link_down", False):
+            # IBKR 1100 requires a genuine 1101/1102 or a newly authenticated session.
+            self.caught_up = False
+            return "server_offline"
+        if not self.identity_ok():
+            self.caught_up = False
+            return "identity"
+        if not self.caught_up:
+            self._schedule_catch_up_retry()
+            return "replaying"
+        return "ready"
 
     def _on_disconnected(self) -> None:
         self.caught_up = False
@@ -227,6 +250,8 @@ class IBKRBroker(QuoteFeed, Executor):
         while not self._stopping and not self.connected:
             await asyncio.sleep(RECONNECT_BACKOFF_S[min(i, len(RECONNECT_BACKOFF_S) - 1)])
             i += 1
+            if self._stopping or self.connected or (self._ib and self._ib.isConnected()):
+                return
             try:
                 await self._connect()
             except Exception as exc:  # noqa: BLE001
@@ -409,6 +434,7 @@ class IBKRBroker(QuoteFeed, Executor):
             if code in (1100, 2110):                 # the gateway lost IBKR's servers (2110: TWS <-> server broken)
                 if not getattr(self, "_link_down", False):
                     self._link_down = True
+                    self.caught_up = False
                     log.warning("IBKR server link LOST (%s): %s - new orders refused until restored", code, error_string)
                     asyncio.ensure_future(self._notify("link_lost", {"code": code, "message": str(error_string)[:200]}))
                 return

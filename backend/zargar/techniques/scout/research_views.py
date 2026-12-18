@@ -58,7 +58,8 @@ def _sources(run) -> dict:
             continue
         result[key] = {"id": sid, "ticker": ticker, "kind": s["kind"], "url": url,
                        "title": _text(s.get("title"), 300), "publisher": _text(s.get("publisher"), 150),
-                       "publishedAt": date.isoformat()}
+                       "publishedAt": date.isoformat(), "format": _text(s.get("format"), 20),
+                       "opened": s.get("opened") is True}
     return result
 
 
@@ -110,7 +111,7 @@ def _review(run, decision, sources):
                 and (ref["kind"] == "reporting" or record.get("opened") is True)):
             quotes[sid] = quote
     # Recheck saved support within the lane, ticker and decision cutoff.
-    valid = (run.version == "independent-v1" and run.completed_at and run.started_at <= run.completed_at
+    valid = (run.version in ("independent-v1", "independent-v2") and run.completed_at and run.started_at <= run.completed_at
              and str(_session(run.started_at)) == run.day == str(_session(run.completed_at))
              and len(refs) == len(ids) == len(quotes) and issuer and reporting and len(issuer | reporting) >= 2
              and len({q.casefold() for q in quotes.values()}) == len(quotes))

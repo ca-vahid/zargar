@@ -25,8 +25,9 @@ from .lab_skills import plan_fields
 
 PAPER_SOURCE = "paper_screen"
 CONTROL = "paper_control"
+TRAIL = "paper_trail"
 DISCOVERY = {"claude": "discover_claude", "gpt": "discover_gpt"}
-SIM_ONLY = (CONTROL, *DISCOVERY.values())
+SIM_ONLY = (CONTROL, TRAIL, *DISCOVERY.values())
 OPEN = ("pending", "ordering", "entered")
 WORKING = ("NEW", "SUBMITTED", "ACCEPTED", "PARTIALLY_FILLED", "WORKING", "PENDING_CANCEL")
 PICKS = 3
@@ -80,6 +81,7 @@ def stage_idea(session, journal, now, ticker, kind, plan, evidence, *, paper_pid
                                hold_sessions=plan["horizon"], status="pending", config=config))
 
     if paper:
+        pending(TRAIL, {**cfg, "paper": False})
         pending("paper", {**cfg, "source": PAPER_SOURCE, "paper": True, "paperBinding": paper_pid,
                           "rank": evidence["screenRank"], "riskPct": risk})
     pending(CONTROL if paper else kind, {**cfg, "paper": False})

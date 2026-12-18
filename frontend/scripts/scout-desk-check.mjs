@@ -46,6 +46,9 @@ const fake = (state) => {
     lastPaperSync: "2026-12-11T21:12:00Z", schedule: [], lanes: [], lessons: [], limitEnd: "15:30",
     runs: [{ id: "example", lane: "claude", day: "2026-12-11", status: "no_trade", proposals: [], costUsd: 0.14, toolCalls: 3 }],
     paper: { lane, routeWarning: null },
+    protection: state === "cleared" ? {issue: null, observedAt: "2026-12-11T21:12:00Z",
+      positions: [{ticker:"ALFA",manager:"released",brokerQty:4,verified:true,mark:75,brokerStop:45,
+        targets:[60,70],aboveTargets:2,sessions:22,horizon:10,due:true,review:"Broker stop only. Review overdue exit",distanceUsd:120}]} : null,
     scorecard: { sampleStart: "2026-10-29", lanes: { agent_claude: sim,
       agent_screen: { ...sim, closed: 34, netPnl: -48.11, meanR: -0.11, meanExcessVsSpy: -0.005, hitRate: 0.41 } },
       vsScreen: {}, gptVsRandom: {}, gate: { verdict: "no proven edge yet", agentVsRandom: {}, checks: [] } },
@@ -150,6 +153,11 @@ try {
     await expectText(/Estimated total/);
     assert.equal(await page.getByText(/New paper entries blocked/).count(), 0);
     await screenshot("cleared");
+    const protection = page.getByRole("region", {name:"Paper exit protection"});
+    await protection.getByText("Stop verified").waitFor();
+    await protection.getByText(/Review overdue exit/).waitFor();
+    await protection.evaluate(node=>node.scrollIntoView({block:"center"}));
+    await screenshot("paper-exit-protection");
     if (name === "desktop") {
       const view = page.locator("select.mode-select");
       await view.selectOption("live");

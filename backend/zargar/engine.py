@@ -254,7 +254,8 @@ class Engine:
             if not self._paired:
                 self.ibkr.on_report = self.orders.on_report
             else:
-                self._tasks.append(asyncio.create_task(self.paper_ibkr.start(), name="ibkr-paper-start"))
+                self._paper_start_task = asyncio.create_task(self.paper_ibkr.start(), name="ibkr-paper-start")
+                self._tasks.append(self._paper_start_task)
             if not bool(getattr(self.config, "ibkr_quotes", False)):
                 # 2026-10-05 21:36 PT (00:36 ET, IBKR's nightly maintenance): a gateway request that never answered held
                 # the WHOLE boot - the API never came up. The IBKR connect + catch-up + sync now run in the background;
@@ -882,6 +883,10 @@ class Engine:
         while True:
             await asyncio.sleep(max(15, int(self.settings.get("ibkr.sync_seconds", 60) or 60)))
             try:
+                startup = getattr(self, "_paper_start_task", None)
+                if (paper and self._paired and self.paper_ibkr and (not startup or startup.done())
+                        and hasattr(self.paper_ibkr, "recover_paper")):
+                    self.paper_ibkr.recover_paper()
                 await self.sync_ibkr_account(paper=paper)
             except Exception:  # noqa: BLE001 - the next pass retries
                 log.exception("IBKR account sync failed")
