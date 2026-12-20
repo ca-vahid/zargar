@@ -46,6 +46,7 @@ backend/gateway_spool.jsonl
 
 # the Discord gateway's live status snapshot (written every minute into backend/ by the running gateway; never source)
 backend/gateway_status.json
+backend/gateway_status.json.tmp
 
 # day-trader-skill working files (watchlists, plans, replays)
 trader/

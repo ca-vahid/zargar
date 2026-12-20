@@ -5,6 +5,7 @@ the window, including missed reviews. No paper or brokerage returns enter the pa
 """
 from __future__ import annotations
 
+import datetime as dt
 import re
 from collections import Counter
 from statistics import fmean
@@ -56,7 +57,18 @@ def _sources(run) -> dict:
         if (not ticker or not re.fullmatch(r"S[1-9]\d{0,5}", sid) or counts[key] != 1 or not url
                 or s.get("kind") not in _KINDS or not date or not run.completed_at or date > run.started_at):
             continue
-        result[key] = {"id": sid, "ticker": ticker, "kind": s["kind"], "url": url,
+        comparison = None
+        raw = _obj(s.get("comparison"))
+        if s.get("format") == "quarterly" and s.get("opened") is True and _number(raw.get("revenueGrowthPct")) is not None:
+            try:
+                current, prior = (dt.date.fromisoformat(raw[k]) for k in ("end", "prior"))
+                if current <= date.date() and 355 <= (current-prior).days <= 375:
+                    comparison = {"end": str(current), "prior": str(prior),
+                                  **{field: _number(raw.get(field)) for field in
+                                     ("revenueGrowthPct", "grossMarginChangePp", "operatingMarginChangePp")}}
+            except (TypeError, ValueError, KeyError):
+                pass
+        result[key] = {"id": sid, "ticker": ticker, "kind": s["kind"], "url": url, "comparison": comparison,
                        "title": _text(s.get("title"), 300), "publisher": _text(s.get("publisher"), 150),
                        "publishedAt": date.isoformat(), "format": _text(s.get("format"), 20),
                        "opened": s.get("opened") is True}
@@ -111,7 +123,7 @@ def _review(run, decision, sources):
                 and (ref["kind"] == "reporting" or record.get("opened") is True)):
             quotes[sid] = quote
     # Recheck saved support within the lane, ticker and decision cutoff.
-    valid = (run.version in ("independent-v1", "independent-v2") and run.completed_at and run.started_at <= run.completed_at
+    valid = (run.version in ("independent-v1", "independent-v2", "independent-v3") and run.completed_at and run.started_at <= run.completed_at
              and str(_session(run.started_at)) == run.day == str(_session(run.completed_at))
              and len(refs) == len(ids) == len(quotes) and issuer and reporting and len(issuer | reporting) >= 2
              and len({q.casefold() for q in quotes.values()}) == len(quotes))

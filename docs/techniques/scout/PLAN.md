@@ -455,3 +455,15 @@ and equal shares. Treat open pairs as unresolved. An alternative that changes po
 can affect a later entry. Track exclusions alongside results. Keep the current strategy gate
 unchanged. The opening move, SPY comparison and Tips source score are research inputs only.
 Do not select a filter using the historical sample and call it validated on the same dates.
+
+### 9.17 Friday follow-up · 2026-12-19
+
+When coverage is lost, keep the paper attempt count, the last reason and the two simulation
+states visible together. A successful simulation does not establish broker availability or a
+missed fill. Count both refusals and missing results separately. Do not reset existing lots
+or retry an expired plan to make the study appear complete.
+
+Next session, check both Gateway sign-ins and a recent paper observation before the early
+preflight. Review any broker-only lot independently. Compare the evidence coverage of the v3
+reviews and inspect excluded candidates before computing any return differences. The standard
+and trailing exit policies, daily allowances and criteria for live authority are unchanged.

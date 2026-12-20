@@ -34,6 +34,8 @@ def _skip_reason(reason: str | None) -> str:
     code = text.partition(":")[0]
     if code in ("limit_expired", "level_not_reached", "window_missed"):
         return "expired"
+    if code in ("paper_unavailable", "paper_wait"):
+        return "gateway"
     if "reconcil" in text:
         return "reconciliation"
     if "already holds" in text or code == "capacity":

@@ -13,7 +13,7 @@ import math
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
-from ...marketstructure.market_calendar import is_trading_day, session_close_minutes
+from ...marketstructure.market_calendar import is_trading_day, previous_trading_day, session_close_minutes
 from ...models import ManagedPositionRow, ScoutEntry, ScoutState, utcnow
 from . import entry as er
 from .form4 import ET
@@ -125,7 +125,10 @@ async def protection(desk, now=None):
             price = stop.get("price") if verified else None
             targets = [x for x in plan.get("targets", []) if _valid_num(x)]
             first = e.entry_ts.astimezone(ET).date().isoformat() if e.entry_ts else e.entry_date
-            elapsed = er.session_index(first, local.date().isoformat(), limit=365)
+            session_day = local.date()
+            if not is_trading_day(session_day) or (local.hour, local.minute) < (9, 30):
+                session_day = previous_trading_day(session_day)
+            elapsed = er.session_index(first, session_day.isoformat(), limit=365)
             horizon = max(1, int(e.hold_sessions or 1))
             due = elapsed is not None and elapsed >= horizon - 1
             reached = sum(mark >= t for t in targets) if mark else 0
@@ -167,6 +170,7 @@ class PaperWatch:
         self.desk = desk
         self.task = None
         self.last = None
+        self.last_day = None
 
     def start(self):
         eng = self.desk.engine
@@ -202,11 +206,12 @@ class PaperWatch:
         data = await protection(desk, now)
         issue = data["issue"]
         if issue:
-            if self.last != issue:
+            if self.last != issue or self.last_day != day.date():
                 await self.alert(day, "gateway", issue)
         elif self.last:
             await self.alert(day, "recovered", "Paper Gateway is connected and synchronized again.")
         self.last = issue
+        self.last_day = day.date()
         if not issue:
             for row in data["positions"]:
                 if row["review"] and row["manager"] != "closing":

@@ -51,6 +51,19 @@ OP_HELLO = 10
 OP_HEARTBEAT_ACK = 11
 
 
+# Discord close codes that retrying cannot fix: 4004 authentication failed, 4010-4014
+# bad shard/version/intents. A human has to refresh the token (or the config).
+FATAL_CLOSE_CODES = (4004, 4010, 4011, 4012, 4013, 4014)
+
+
+def is_auth_failure(exc: BaseException) -> bool:
+    code = getattr(getattr(exc, "rcvd", None), "code", None) or getattr(exc, "code", None)
+    if code in FATAL_CLOSE_CODES:
+        return True
+    text = str(exc)
+    return any(f"received {c} " in text for c in FATAL_CLOSE_CODES) or "Authentication failed" in text
+
+
 def _identify(token: str) -> dict:
     # user-account IDENTIFY: token + client properties, NO intents (intents are
     # bot-only). Properties mimic a desktop web client.
@@ -595,6 +608,9 @@ class Gateway:
         self._reconnects = 0
         self._idle_reconnects = 0
         self._recovering = False
+        # 2026-12-18: a refused login (close 4004 etc.) used to read "connected" all
+        # day - sticky until a READY proves the session is accepted again
+        self._auth_error: str | None = None
         self.status_path = Path.cwd() / "gateway_status.json"
 
     async def run(self) -> None:
@@ -608,7 +624,13 @@ class Gateway:
             except Exception as exc:
                 self._reconnects += 1
                 self._connected_at = None
-                self._write_status(state="disconnected", note=str(exc)[:200])
+                if is_auth_failure(exc):
+                    self._auth_error = "Discord rejected the session. Automatic retries stopped."
+                    self._write_status(state="auth-failed", note=self._auth_error)
+                    print("[gateway] authorization refused. Intake stopped.")
+                    return
+                else:
+                    self._write_status(state="disconnected", note=str(exc)[:200])
                 print(f"[gateway] disconnected: {exc}; reconnecting in {backoff:.0f}s")
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 60)
@@ -645,6 +667,10 @@ class Gateway:
         finally:
             hb.cancel()
             status.cancel()
+            # these two outlived every session before 2026-12-18: each reconnect
+            # leaked a liveness writer that kept reporting "connected"
+            idle.cancel()
+            live.cancel()
             if poll:
                 poll.cancel()
             if peek:
@@ -925,7 +951,10 @@ class Gateway:
 
     async def _liveness_loop(self) -> None:
         while True:
-            self._write_status(state="connected")
+            if self._auth_error:
+                self._write_status(state="auth-failed", note=self._auth_error)
+            else:
+                self._write_status(state="connected")
             await asyncio.sleep(30)
 
     def _write_status(self, *, state: str, note: str = "") -> None:
@@ -989,6 +1018,7 @@ class Gateway:
             return
         t = data.get("t")
         if t == "READY":
+            self._auth_error = None
             u = (data["d"].get("user") or {})
             self.user_id = str(u.get("id") or "")
             print(f"[gateway] READY as {u.get('username')} "

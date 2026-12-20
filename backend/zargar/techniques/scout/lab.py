@@ -37,7 +37,7 @@ async def report(session: AsyncSession, start: dt.date, end: dt.date, selected: 
         research = replay(dt.date.fromisoformat(chosen), runs, picks)
     independent = await research_view(session, lo, hi, chosen, enabled)
     independent["followups"] = await outcomes.followups(session, independent, research)
-    independent["exitStudy"] = await outcomes.exits(session, lo, hi)
+    independent["exitStudy"] = await outcomes.exits(session, lo, hi, chosen)
     independent["tipSources"] = await outcomes.tips(session, lo, hi)
     return {"day": chosen, "days": (end - start).days + 1, "start": lo, "end": hi, "sessions": available,
             "modelSessions": model_days,

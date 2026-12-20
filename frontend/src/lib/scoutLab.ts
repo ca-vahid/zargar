@@ -56,6 +56,8 @@ export interface IndependentRun {
   sources: {
     id: string; ticker: string; kind: "filings" | "announcements" | "reporting";
     title: string; publisher: string; url: string | null; publishedAt: string | null; format?: string; opened?: boolean;
+    comparison?: { end: string; prior: string; revenueGrowthPct: number; operatingMarginChangePp?: number | null;
+      grossMarginChangePp?: number | null } | null;
   }[];
   searches: { ticker: string; kind: string; status: string; count: number }[];
 }
@@ -93,10 +95,16 @@ export interface ResearchStats {
   selectedMeanR: number | null; deltaR: number | null;
 }
 
+export interface StudyLeg {
+  status: string; issue: string | null; attempts: number; qty: number | null; entry: number | null;
+}
+
 export interface IndependentResearch {
   followups?: { lane: string; ticker: string; verdict: string; timely: boolean; openingPct: number | null;
     marketPct: number | null; returns: (number | null)[]; benchmark: (number | null)[] }[];
-  exitStudy?: { matched: number; unresolved: number; excluded: number; baseline: number | null; trailing: number | null };
+  exitStudy?: { matched: number; unresolved: number; excluded: number; baseline: number | null; trailing: number | null;
+    details?: {ticker: string; status: string; reason: string | null; paper: StudyLeg | null;
+      standard: StudyLeg | null; trailing: StudyLeg | null}[] };
   tipSources?: { source: string; book: string; closed: number; days: number; meanPct: number; score: number | null }[];
   enabled: boolean;
   discoveryEnabled?: boolean;

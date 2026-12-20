@@ -23,7 +23,7 @@ import { useWorkspace, workspaceOf } from "../lib/workspace";
 type Tab = "compose" | "tips" | "approvals" | "knowledge" | "sources" | "analyst" | "inbox";
 const TABS: Tab[] = ["tips", "approvals", "knowledge", "compose", "analyst", "inbox", "sources"];
 
-function DeliveryStatus() {
+function DeliveryStatus({ manual }: { manual: () => void }) {
   const { data, error, loading, reload } = useAsync(api.tipDelivery, []);
   useEffect(() => {
     const id = window.setInterval(() => { if (!document.hidden) reload(); }, 60000);
@@ -31,7 +31,8 @@ function DeliveryStatus() {
   }, [reload]);
   const state = error ? "unknown" : data?.state;
   const delayed = state === "delayed";
-  const label = delayed ? "Delayed" : state === "live" ? "Connected" : state === "stalled" ? "Stalled"
+  const refused = !error && data?.gateway?.state === "auth-failed";
+  const label = refused ? "Login refused" : delayed ? "Delayed" : state === "live" ? "Connected" : state === "stalled" ? "Stalled"
     : loading && !data ? "Checking" : "Status unknown";
   const gw = error ? undefined : data?.gateway;
   const notes = error ? ["The latest delivery check failed."] : [...(data?.reasons ?? []), ...(data?.warnings ?? [])];
@@ -40,7 +41,8 @@ function DeliveryStatus() {
       <div className="delivery-line">
         <strong>Discord</strong>
         <span className={`status-pill ${delayed ? "warn" : state === "live" ? "ok" : state === "stalled" ? "bad" : "dim"}`} role="status">{label}</span>
-        {gw?.frameAgeS != null && <span>Last frame {Math.max(0, Math.round(gw.frameAgeS))}s before check</span>}
+        {refused && <button type="button" className="chip-btn" onClick={manual}>Open Manual tip</button>}
+        {!refused && gw?.frameAgeS != null && <span>Last frame {Math.max(0, Math.round(gw.frameAgeS))}s before check</span>}
         {gw?.lastMessageAt && <span>Last message {fmtDateTime(gw.lastMessageAt)}</span>}
         {gw?.ledger?.pending != null && <span>{gw.ledger.pending} pending</span>}
         <button className="chip-btn" type="button" onClick={reload} disabled={loading}>Check delivery</button>
@@ -93,7 +95,7 @@ export function InboxPage() {
         </div>
       </div>
 
-      {(tab === "tips" || tab === "inbox") && <DeliveryStatus />}
+      {(tab === "tips" || tab === "inbox") && <DeliveryStatus manual={() => setTab("compose")} />}
 
       {/* pending approvals live in their OWN tab (user, 2026-08-29) — elsewhere
           only a one-line pointer, never the full pile */}
@@ -1084,7 +1086,7 @@ function TipsTab() {
         <div className="panel-head">Tips</div>
         <div className="bl-cards">
           {loadedState.loading && merged.length === 0 ? <Spinner />
-            : merged.length === 0 ? <div className="empty">No tips yet — add one from the New tip tab.</div>
+            : merged.length === 0 ? <div className="empty">No tips yet. Add one in Manual tip.</div>
             : visible.slice(0, 30).map((s) => {
               const failed = (s.verification?.checks ?? []).filter((c) => !c.passed);
               const contract = contractLabel(s);
@@ -1127,7 +1129,7 @@ function TipsTab() {
         ) : loadedState.error && merged.length === 0 ? (
           <ErrorState message={loadedState.error} onRetry={loadedState.reload} />
         ) : merged.length === 0 ? (
-          <div className="empty">No tips yet — add one from the New tip tab.</div>
+          <div className="empty">No tips yet. Add one in Manual tip.</div>
         ) : (
           <table className="tbl">
             <thead>

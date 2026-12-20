@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { EmptyState } from "../components/ui";
 import { fmtCcy } from "../lib/format";
-import type { IndependentResearch, IndependentRun, ResearchLane, ResearchPick, ResearchStats } from "../lib/scoutLab";
+import type { IndependentResearch, IndependentRun, ResearchLane, ResearchPick, ResearchStats, StudyLeg } from "../lib/scoutLab";
 
 const models = { claude: "Claude", gpt: "GPT" };
 const lanes = ["claude", "gpt"] as const;
@@ -44,6 +44,23 @@ function SourceLink({ source }: { source: IndependentRun["sources"][number] }) {
   </>;
 }
 
+function QuarterComparison({ run, ticker }: { run?: IndependentRun; ticker: string }) {
+  const facts = run?.sources.find(s => s.ticker === ticker && s.format === "quarterly" && s.opened);
+  if (!facts) return null;
+  const comp = facts.comparison;
+  if (!comp) return <p className="lab-caution">No verified year-over-year comparison saved for this review.</p>;
+  const signed = (v: number) => (v > 0 ? "+" : "") + v.toFixed(2);
+  return <div className="lab-quarter">
+    <strong>Reported quarter · {comp.end} vs {comp.prior}</strong>
+    <div className="lab-run">
+      <span>Revenue {signed(comp.revenueGrowthPct)}%</span>
+      {comp.grossMarginChangePp != null && <span>Gross margin {signed(comp.grossMarginChangePp)} pp</span>}
+      {comp.operatingMarginChangePp != null && <span>Operating margin {signed(comp.operatingMarginChangePp)} pp</span>}
+    </div>
+    <p>Calculated from the same SEC series. Margin changes use percentage points.</p>
+  </div>;
+}
+
 function ModelReview({ pick, lane, run, discovery }: { pick: ResearchPick; lane: ResearchLane; run?: IndependentRun; discovery?: boolean }) {
   const review = pick.reviews[lane];
   const searches = run?.searches.filter(s => s.ticker === pick.ticker) ?? [];
@@ -67,6 +84,7 @@ function ModelReview({ pick, lane, run, discovery }: { pick: ResearchPick; lane:
           <dt>Opposing evidence</dt><dd>{review.counterevidence || "Unavailable"}</dd>
           <dt>What would change this view</dt><dd>{review.changeOfView || "Unavailable"}</dd>
         </dl>
+        <QuarterComparison run={run} ticker={pick.ticker} />
         <h4>Cited evidence</h4>
         {review.citations.length ? <ul>
           {review.citations.map((id, index) => {
@@ -204,6 +222,18 @@ function PolicyResult({ lane, stats: s }: { lane: ResearchLane; stats: ResearchS
   );
 }
 
+function StudyFill({ label, leg }: { label: string; leg: StudyLeg | null }) {
+  if (!leg) return <div><strong>{label}</strong><p>Unavailable</p></div>;
+  const execution = leg.qty != null && leg.entry != null && ["entered","closed"].includes(leg.status);
+  return <div>
+    <strong>{label}</strong>
+    <p>{leg.status === "entered" ? "Open" : leg.status.replaceAll("_", " ")}
+      {execution && <> · {leg.qty} × {fmtCcy(leg.entry!, "USD", 2)}</>}</p>
+    {leg.issue && <p>{leg.issue}</p>}
+    {leg.attempts > 1 && <p>{leg.attempts} entry checks</p>}
+  </div>;
+}
+
 function StudyResults({ data }: { data: IndependentResearch }) {
   const [period, setPeriod] = useState(0);
   const exits = data.exitStudy;
@@ -233,6 +263,19 @@ function StudyResults({ data }: { data: IndependentResearch }) {
         <div><dt>Matched exits</dt><dd>{exits.matched}</dd></div>
       </dl>
       <p>{exits.unresolved} unresolved · {exits.excluded} excluded · Only closed pairs with equal shares and same-session entries count.</p>
+      {!!exits.details?.length && <section aria-label="Orders and simulations">
+        <h4>Paper and simulations · {data.day}</h4>
+        {exits.details.map(row => <div key={row.ticker} className="lab-exit-row">
+          <div className="lab-row"><b>{row.ticker}</b>
+            <span>{row.status === "excluded" ? "Excluded · " + row.reason :
+              row.status === "matched" ? "Matched" : "Awaiting results"}</span></div>
+          <div className="lab-exit-grid">
+            <StudyFill label="IBKR Paper" leg={row.paper} />
+            <StudyFill label="Standard sim" leg={row.standard} />
+            <StudyFill label="Trailing sim" leg={row.trailing} />
+          </div>
+        </div>)}
+      </section>}
     </section>}
     {!!data.tipSources?.length && <section className="panel panel-body" aria-label="Tips source comparison">
       <h3>Tips sources · simulated stocks</h3>

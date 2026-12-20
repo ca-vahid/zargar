@@ -8,6 +8,7 @@ function independentReport(day, start, end) {
     baselineMeanR: -0.30, policyMeanR: 0.32, policyDeltaR: 0.62, selectedMeanR: 0.64, deltaR: 0.94 };
   const sources = lane => [
     { id: "S1", ticker: "ALFA", kind: "filings", title: "Quarterly results", publisher: "Issuer filings",
+      format: "quarterly", opened: true, comparison: {end:"2026-09-30",prior:"2025-09-30",revenueGrowthPct:12.0,grossMarginChangePp:-0.75},
       publishedAt: "2026-12-10T14:00:00Z", url: "https://" + lane + ".invalid/filing" },
     { id: "S2", ticker: "ALFA", kind: "reporting", title: "Industry demand update", publisher: "Example News",
       publishedAt: "2026-12-10T15:30:00Z", url: "https://" + lane + ".invalid/story" },
@@ -43,7 +44,11 @@ function independentReport(day, start, end) {
   return { enabled: false, day, sessions: [end, "2026-12-09"], discoveryEnabled: true, paperSelection: "independent",
     followups: empty ? [] : [{lane:"claude discovery",ticker:"ALFA",verdict:"uncertain",timely:true,
       openingPct:0.62,marketPct:-0.14,returns:[1,2.5,null],benchmark:[0.5,0.85,null]}],
-    exitStudy: {matched:3,unresolved:2,excluded:1,baseline:4.5,trailing:5.6},
+    exitStudy: {matched:3,unresolved:2,excluded:1,baseline:4.5,trailing:5.6,
+      details: empty ? [] : [{ticker:"ECHO",status:"excluded",reason:"Standard skipped",
+        paper:{status:"skipped",issue:"Paper connection unavailable",attempts:7,qty:null,entry:null},
+        standard:{status:"skipped",issue:"Already held",attempts:1,qty:null,entry:null},
+        trailing:{status:"entered",issue:null,attempts:1,qty:1,entry:169.25}}]},
     tipSources: [{source:"Fictional research feed for long term growth",book:"immediate",closed:8,days:5,meanPct:0.2,score:null}],
     discovery: {
       claude: { nominated: 1, supported: 1, filled: 1, closed: 1, meanR: 0.64,
@@ -211,6 +216,15 @@ export async function checkLab({ page, base, screenshot }) {
   await outcomes.evaluate(node=>node.scrollIntoView({block:"start"}));
   await shot("followups");
   await lab.getByRole("region",{name:"Exit comparison"}).getByText("$5.60").waitFor();
+  const pair = lab.getByRole("region",{name:"Orders and simulations"});
+  await pair.getByText("7 entry checks").waitFor();
+  await pair.getByText("Excluded · Standard skipped").waitFor();
+  await pair.getByText(/169.25/).waitFor();
+  await pair.getByText("Already held").waitFor();
+  await pair.evaluate(node=>node.scrollIntoView({block:"center"}));
+  await shot("paired-exits");
+  await claude.getByText("Revenue +12.00%").waitFor();
+  await claude.getByText("Gross margin -0.75 pp").waitFor();
   const tipsPanel = lab.getByRole("region",{name:"Tips source comparison"});
   await tipsPanel.getByText(/Fictional research/).waitFor();
   await tipsPanel.evaluate(node=>node.scrollIntoView({block:"center"}));

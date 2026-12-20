@@ -65,6 +65,20 @@ function Stop-DiscordIntake {
 
 # Launch scripts\discord-intake.ps1 in its OWN window (never this terminal).
 function Start-DiscordIntake {
+  # Do not loop on a terminal login refusal when the main app restarts.
+  $intakeStatus = Join-Path $Root 'backend\gateway_status.json'
+  if (Test-Path -LiteralPath $intakeStatus) {
+    try {
+      $priorIntake = Get-Content -LiteralPath $intakeStatus -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+      if ($priorIntake.state -eq 'auth-failed') {
+        Warn 'Discord previously refused the session. Intake remains offline. Use Tips > Manual tip.'
+        return
+      }
+    } catch {
+      Warn 'Cannot verify the Discord status. Skipping automatic intake startup.'
+      return
+    }
+  }
   $intake = Join-Path $Root "scripts\discord-intake.ps1"
   if (-not (Test-Path $intake)) { Warn "discord-intake.ps1 missing - skipping intake"; return }
   $psHost = (Get-Command pwsh -ErrorAction SilentlyContinue).Source

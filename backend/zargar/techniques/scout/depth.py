@@ -85,13 +85,52 @@ def news_host(url):
     return None
 
 
+def comparable_quarters(series, cutoff):
+    """Compare the latest observed revenue quarter only with its unambiguous prior year."""
+    revenue = series.get("revenue", {})
+    if not revenue:
+        return None
+    end = max(revenue)
+    if (cutoff.astimezone(ET).date() - end).days > 150:
+        return None
+    start, value = revenue[end]
+    if value <= 0:
+        return None
+    previous = [
+        d
+        for d, (s, v) in revenue.items()
+        if 355 <= (end - d).days <= 375
+        and 355 <= (start - s).days <= 375
+        and abs((end - start).days - (d - s).days) <= 7
+        and v > 0
+    ]
+    if len(previous) != 1:
+        return None
+    prior = previous[0]
+    change = 100 * (value / revenue[prior][1] - 1)
+    if not math.isfinite(change):
+        return None
+    result = {"end": str(end), "prior": str(prior), "revenueGrowthPct": round(change, 2)}
+    for concept, metric in (
+        ("GrossProfit", "grossMarginChangePp"),
+        ("OperatingIncomeLoss", "operatingMarginChangePp"),
+    ):
+        values = series.get(concept, {})
+        if not all(d in values and values[d][0] == revenue[d][0] for d in (end, prior)):
+            continue
+        delta = 100 * (values[end][1] / value - values[prior][1] / revenue[prior][1])
+        if math.isfinite(delta):
+            result[metric] = round(delta, 2)
+    return result
+
+
 def quarterly_facts(data, cik, ticker, cutoff):
     """Only actual 3-month income-statement flows. Never estimate Q4 from an annual total."""
     if int(data.get("cik") or 0) != int(cik):
         return None
     gaap = data.get("facts", {}).get("us-gaap", {})
     since = cutoff.astimezone(ET).date() - dt.timedelta(days=680)
-    lines, used = [], []
+    lines, used, series = [], [], {}
     for key in CONCEPTS:
         if key in CONCEPTS[:3] and any(line.startswith("Revenue ") for line in lines):
             continue
@@ -125,7 +164,10 @@ def quarterly_facts(data, cik, ticker, cutoff):
         if not values:
             continue
         name = ("Revenue " + key) if key in CONCEPTS[:3] else key
-        lines.append(name + " " + ", ".join(f"{end}={val:g}" for end, (_, _, val) in values))
+        series["revenue" if key in CONCEPTS[:3] else key] = {
+            end: (start, val) for end, (_, start, val) in values
+        }
+        lines.append(name + " " + ", ".join(f"{end}={val:.15g}" for end, (_, _, val) in values))
         used.extend(v[0] for _, v in values)
     if not used or (cutoff - max(used)).days > 120:
         return None
@@ -137,6 +179,7 @@ def quarterly_facts(data, cik, ticker, cutoff):
         "publishedAt": max(used).astimezone(dt.UTC).isoformat(),
         "opened": True,
         "format": "quarterly",
+        "comparison": comparable_quarters(series, cutoff),
     }
 
 

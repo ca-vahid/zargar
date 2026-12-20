@@ -791,6 +791,16 @@ class ScoutDesk:
         else:
             book = await bk.ensure_book(self.engine, lane, starting_cash=float(cfg.get("bookCash") or 100_000.0))
             pid = book["id"]
+            if lane == TRAIL:
+                # A standard position from an earlier session prevents a paired entry.
+                # It must never suppress the independent paper plan.
+                async with self.engine.sf() as s:
+                    unavailable = await s.scalar(select(ScoutEntry.id).where(
+                        ScoutEntry.book == CONTROL, ScoutEntry.ticker == ticker, ScoutEntry.candidate_id != cid,
+                        ScoutEntry.status.in_(("entered", "ordering"))).limit(1))
+                if unavailable:
+                    return await self._finish(eid, status="skipped", code="comparison_unavailable",
+                                              reason="Already held in the standard comparison")
             if lane in SIM_ONLY:
                 async with self.engine.sf() as s:
                     other = await s.scalar(select(ScoutEntry.id).where(
@@ -1146,7 +1156,9 @@ class ScoutDesk:
         for r in paper:
             if r.status in ("skipped", "unfilled"):
                 reason = (r.reason or "").lower()
-                if "reconcil" in reason:
+                if reason.startswith(("paper_unavailable:", "paper_wait:")):
+                    reasons["gateway"] += 1
+                elif "reconcil" in reason:
                     reasons["reconciliation"] += 1
                 elif "already holds" in reason:
                     reasons["capacity"] += 1

@@ -37,7 +37,7 @@ const fake = (state) => {
       matched: 8, closedNet: 34.18, commissions: 16.07, wins: 5, closedDrawdown: 22.97,
       lastFill: "2026-12-09T15:45:00Z", firstSession: "2026-10-29", sessions: 21,
       sources: { agent_screen: { plans: 15, filled: 7 }, agent_claude: { plans: 10, filled: 3 } },
-      skipCounts: { capacity: 9, window: 3, spread: 2 },
+      skipCounts: { capacity: 8, gateway: 1, window: 3, spread: 2 },
     },
   };
   const sim = { closed: 16, netPnl: 78.21, meanR: 0.15, hitRate: 0.5625, meanExcessVsSpy: 0.016, open: 2, pending: 0 };
@@ -109,7 +109,9 @@ try {
           "/api/auth/config": { required: false, providers: [] },
           "/api/auth/me": { user: { name: "Example", provider: "google" } },
           "/api/scout/agent": fake(state), "/api/techniques": registry,
-          "/api/tip/intake/liveness": state === "late" ?
+          "/api/tip/intake/liveness": state === "refused" ?
+            {ok:false,state:"stalled",warnings:[],reasons:["Discord rejected the session."],gateway:{state:"auth-failed"}} :
+            state === "late" ?
             { ok: true, state: "delayed", warnings: ["A delivery was 20 minutes late"], reasons: [], gateway: {} } :
             { ok: false, state: "stalled", warnings: [],
             reasons: ["Delivery backlog detected"], gateway: { ledger: { pending: 2 }, frameAgeS: 12 } },
@@ -226,8 +228,14 @@ try {
     await expectText("Stalled");
     await expectText(/Delivery backlog detected/);
     await screenshot("tips");
-    state = "late";
+    state = "refused";
     await page.reload();
+    await expectText("Login refused");
+    await screenshot("refused");
+    await page.getByRole("button",{name:"Open Manual tip"}).click();
+    await page.getByRole("tab",{name:"Manual tip",selected:true}).waitFor();
+    state = "late";
+    await page.goto(base + "/techniques/tips");
     await expectText("Delayed");
     await expectText("A delivery was 20 minutes late");
     assert.equal(await page.getByText("Connected", { exact: true }).count(), 0);

@@ -104,7 +104,84 @@ async def followups(session, independent, research, now=None):
     return out
 
 
-async def exits(session, lo, hi):
+def _valid_price(value):
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def _arm_valid(row):
+    if row.status not in ("entered", "closed"):
+        return row.status in ("pending", "ordering")
+    return bool(
+        row.kind == "shadow"
+        and not row.archived
+        and not row.quarantined
+        and row.entry_ts
+        and str(row.entry_ts.astimezone(ET).date()) == row.entry_date
+        and _valid_price(row.qty)
+        and _valid_price(row.entry_price)
+        and (
+            row.status != "closed"
+            or (
+                _valid_price(row.exit_price)
+                and row.net_pnl is not None
+                and math.isfinite(row.net_pnl)
+                and row.exit_ts
+                and row.exit_ts >= row.entry_ts
+            )
+        )
+    )
+
+
+def classify_pair(control, trail):
+    """Fail terminal and mismatched legs before checking for a pending partner."""
+    a, b = control, trail
+    if a is None or b is None:
+        return "excluded", "Missing comparison plan"
+    if (a.ticker, a.entry_date) != (b.ticker, b.entry_date):
+        return "excluded", "Different symbol or session"
+    for name, row in (("Standard", a), ("Trailing", b)):
+        if row.status in ("skipped", "unfilled"):
+            return "excluded", f"{name} {row.status}"
+        if not _arm_valid(row):
+            return "excluded", f"{name} evidence incomplete"
+    if all(r.status in ("entered", "closed") for r in (a, b)):
+        if a.qty != b.qty:
+            return "excluded", "Different entry quantities"
+        if a.portfolio_id == b.portfolio_id:
+            return "excluded", "Same simulation portfolio"
+    if a.status == b.status == "closed":
+        return "matched", None
+    return "unresolved", "Awaiting both entries or exits"
+
+
+def _summary(row):
+    if row is None:
+        return None
+    reason = (row.reason or "").casefold()
+    issue = None
+    if row.status in ("skipped", "pending", "unfilled", "ordering"):
+        if "already held" in reason or "already holds" in reason:
+            issue = "Already held"
+        elif reason.startswith(("paper_unavailable:", "paper_wait:")):
+            issue = "Paper connection unavailable"
+        elif "reconcil" in reason:
+            issue = "Holdings need reconciliation"
+        elif "spread" in reason or "quote" in reason:
+            issue = "Quote or spread check"
+        elif reason.startswith("size:"):
+            issue = "Size or capacity limit"
+    return {
+        "status": row.status,
+        "issue": issue,
+        "attempts": row.attempt_count or 0,
+        "qty": row.qty if _valid_price(row.qty) else None,
+        "entry": row.entry_price if _valid_price(row.entry_price) else None,
+    }
+
+
+async def exits(session, lo, hi, selected=None):
+    from sqlalchemy import func
+
     query = (
         select(
             ScoutEntry.candidate_id,
@@ -115,52 +192,53 @@ async def exits(session, lo, hi):
             ScoutEntry.entry_ts,
             ScoutEntry.entry_price,
             ScoutEntry.qty,
+            ScoutEntry.portfolio_id,
             ScoutEntry.exit_price,
+            ScoutEntry.exit_ts,
             ScoutEntry.net_pnl,
+            ScoutEntry.reason,
+            func.jsonb_array_length(ScoutEntry.attempts).label("attempt_count"),
             Portfolio.kind,
             Portfolio.archived,
             Portfolio.quarantined,
         )
         .outerjoin(Portfolio, Portfolio.id == ScoutEntry.portfolio_id)
-        .where(ScoutEntry.book.in_((CONTROL, TRAIL)), ScoutEntry.entry_date.between(lo, hi))
+        .where(ScoutEntry.book.in_((CONTROL, TRAIL, "paper")), ScoutEntry.entry_date.between(lo, hi))
     )
     pairs = defaultdict(dict)
     for row in await session.execute(query):
         pairs[row.candidate_id][row.book] = row
-    matched, pending, excluded = [], 0, 0
+    matched, pending, excluded, details = [], 0, 0, []
     for pair in pairs.values():
-        if len(pair) != 2:  # legacy control without an alternative
-            continue
-        a, b = pair[CONTROL], pair[TRAIL]
-        if any(r.status in ("ordering", "pending", "entered") for r in (a, b)):
-            pending += 1
-        elif (
-            a.ticker == b.ticker
-            and a.qty == b.qty
-            and a.entry_date == b.entry_date
-            and all(
-                r.status == "closed"
-                and r.kind == "shadow"
-                and not r.archived
-                and not r.quarantined
-                and r.entry_ts
-                and str(r.entry_ts.astimezone(ET).date()) == r.entry_date
-                and r.entry_price
-                and r.exit_price
-                and r.net_pnl is not None
-                and math.isfinite(r.net_pnl)
-                for r in (a, b)
-            )
-        ):
+        if TRAIL not in pair:
+            continue  # earlier control-only experiment
+        a, b = pair.get(CONTROL), pair[TRAIL]
+        status, why = classify_pair(a, b)
+        if status == "matched":
             matched.append((a.net_pnl, b.net_pnl))
+        elif status == "unresolved":
+            pending += 1
         else:
             excluded += 1
+        if b.entry_date == selected:
+            paper = pair.get("paper")
+            details.append(
+                {
+                    "ticker": b.ticker,
+                    "status": status,
+                    "reason": why,
+                    "paper": _summary(paper) if paper and paper.ticker == b.ticker else None,
+                    "standard": _summary(a),
+                    "trailing": _summary(b),
+                }
+            )
     return {
         "matched": len(matched),
         "unresolved": pending,
         "excluded": excluded,
         "baseline": round(sum(x for x, _ in matched), 2) if matched else None,
         "trailing": round(sum(y for _, y in matched), 2) if matched else None,
+        "details": sorted(details, key=lambda v: v["ticker"]),
     }
 
 

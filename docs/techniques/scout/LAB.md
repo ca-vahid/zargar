@@ -209,3 +209,20 @@ independently before treating the study as operational.
   mean of per-entry-day average returns divided by their sample standard deviation. Rank
   only after ten cycles on five days and positive dispersion. Do not infer an option result,
   a live return or a reliable edge from this descriptive ranking.
+
+### Session detail · 0.9.85
+
+The session view separates IBKR paper status and entry attempts from both simulation results.
+A skipped, unfilled, mistimed, same-book, unequal-quantity or otherwise invalid pair is excluded
+as soon as the mismatch is known. An open position on the other side stays managed as before.
+Only two eligible, closed shadow positions with matching candidate, symbol, quantity and
+entry session contribute to the comparison. Excluded rows earn no imputed return.
+
+Independent v3 attaches the nominating model's question to the corresponding paper review
+when the same company appears in both lists. The other model's question and the frozen
+paper list remain independent. A quarterly comparison needs an unambiguous prior-year
+period for the same revenue concept. Endpoints must be 355–375 days apart, durations
+within seven days, and both revenue values positive. Margin comparisons additionally
+require identical dates for income and revenue. Changes in margin are percentage points.
+Unavailable comparisons remain blank. These calculations are part of the original SEC
+source and do not qualify as separate reporting. Old decisions and costs are unchanged.

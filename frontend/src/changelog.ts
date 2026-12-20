@@ -4,7 +4,7 @@
 // commit log); every release bumps APP_VERSION here AND in package.json,
 // backend/zargar/__init__.py and backend/pyproject.toml.
 
-export const APP_VERSION = "0.9.84";
+export const APP_VERSION = "0.9.85";
 
 export type ChangeTag = "major" | "new" | "improved" | "fixed" | "security";
 
@@ -17,6 +17,12 @@ export interface Release {
 }
 
 export const CHANGELOG: Release[] = [
+  {version:"0.9.85",date:"2026-12-19",title:"Scout session review and connection checks",items:[
+    {tag:"fixed",text:"Exclude skipped and mismatched comparisons immediately. The Lab shows paper, standard and trailing results separately for each stock."},
+    {tag:"improved",text:"Independent reviews retain each model’s question when a stock overlaps the paper list. Compare reported quarters on the same basis."},
+    {tag:"fixed",text:"Carry a missing paper connection alert into the next trading day. Preserve the last session count over weekends."},
+    {tag:"improved",text:"Tips explains refused Discord logins and offers direct manual entry."},
+  ]},
   {version:"0.9.84",date:"2026-12-17",title:"Scout exits, evidence and recovery",items:[
     {tag:"fixed",text:"Scout matches simulator stop sales against executions and checks paper settlements throughout the session."},
     {tag:"improved",text:"Paper checks the Gateway before screening and can reconsider unsent plans within the morning entry window."},

@@ -116,6 +116,11 @@
 .lab-discoveries .lab-review { margin-top: var(--sp-3); }
 .lab-discoveries .lab-run { margin: var(--sp-2) 0; font-size: var(--fs-1); }
 .lab-discoveries summary { color: var(--text-1); }
+.lab-quarter { margin-block: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
+.lab-exit-row { border-top: 1px solid var(--border); padding-block: 12px; }
+.lab-exit-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,170px),1fr)); gap: 8px 14px; margin-top: 8px; font-variant-numeric: tabular-nums; }
+.lab-exit-grid p { margin: 2px 0; }
+.lab-exit-grid strong { font-size: var(--fs-2); }
 .lab-independent summary { cursor: pointer; padding-block: 8px; font-weight: 600; }
 .lab-independent details { margin-top: 10px; border-top: 1px solid var(--border); }
 .lab-independent details:last-child { margin-bottom: -6px; }

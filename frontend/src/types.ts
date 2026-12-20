@@ -920,7 +920,7 @@ export interface PaperDiscrepancy {
 export interface TipDelivery {
   ok: boolean; state: "live" | "delayed" | "stalled" | "unknown"; checkedAt: string;
   reasons: string[]; warnings?: string[];
-  gateway: {frameAgeS?: number | null; lastMessageAt?: string | null; ledger?: {pending?: number} | null};
+  gateway: {state?: string; frameAgeS?: number | null; lastMessageAt?: string | null; ledger?: {pending?: number} | null};
 }
 
 export interface ScoutLane {

@@ -60,10 +60,14 @@ async def liveness(eng, *, base: Path | None = None, now: dt.datetime | None = N
               "connectedAt": st.get("connectedAt"), "lastMessageAt": st.get("lastMessageAt"),
               "reconnects": st.get("reconnects"), "idleReconnects": st.get("idleReconnects"),
               "recovering": st.get("recovering"), "ledger": st.get("ledger"), "watched": st.get("watched")}
-        if age is None or age > STALE_STATUS_S:
+        if st.get("state") == "auth-failed":
+            reasons.append("Discord rejected the session. Intake is offline. Use Manual tip for individual alerts.")
+        elif age is None or age > STALE_STATUS_S:
             reasons.append(f"gateway status file is {age:.0f}s old — the gateway process is hung or gone" if age else
                            "gateway status file has no timestamp")
-        if st.get("state") not in ("connected",):
+        if st.get("state") == "auth-failed":
+            pass  # The rejection is terminal. Do not expose provider text or a stale-frame warning.
+        elif st.get("state") not in ("connected",):
             reasons.append(f"gateway state is {st.get('state')!r}: {st.get('note') or ''}".strip())
         elif frame_age is not None and frame_age > STALE_FRAME_S:
             reasons.append(f"connected but no frame from Discord for {frame_age:.0f}s — stuck pipe")

@@ -3326,3 +3326,19 @@ The incident replay fixture stays local. Use synthetic values for tests. The rea
   Follow-up prices and Tips rankings are descriptive. No model gets trading authority.
   Only the Alpaca data endpoint receives its data credentials. SEC and news links are
   evidence only. See [Scout Lab](techniques/scout/LAB.md) for source and measurement limits.
+
+### 2026-12-19 · First-session findings · 0.9.85
+
+* The trailing study cannot open a duplicate comparison against a symbol already open or ordering
+  in the standard simulation. This constraint applies to the trailing study alone. Paper eligibility,
+  sizing, retained positions and live authority are unchanged. Count a skipped or invalid leg as
+  excluded immediately, including when the other simulation still holds its position.
+* A persistent gateway outage can produce a reminder on the next trading day. Each trading day
+  still has one notification per class. Display elapsed holding sessions through the previous
+  trading day on a weekend, holiday or before the opening bell. A disconnected Gateway leaves
+  current broker stop verification unavailable.
+* A fatal Discord rejection ends the listener. Preserve the rejected status across app restarts,
+  suppress automatic relaunch and offer manual intake. The diagnostics for this state must never
+  include raw provider messages. See [Discord gateway close codes](https://docs.discord.com/developers/topics/opcodes-and-status-codes).
+* The only new exclusion for a transient file in source review is the exact atomic status writer
+  path beside the existing gateway status JSON. Release identity and inventory checks still apply.

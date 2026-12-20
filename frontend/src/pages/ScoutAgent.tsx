@@ -75,7 +75,7 @@ const sourceNames: Record<string, string> = {
   paper_screen: "Independent paper screen", agent_screen: "Screen", agent_claude: "Claude", agent_gpt: "GPT", unknown: "Unattributed",
 };
 const skipNames: Record<string, string> = {
-  capacity: "At capacity", limit: "Limit expired", reconciliation: "Awaiting reconciliation",
+  capacity: "At capacity", limit: "Limit expired", reconciliation: "Awaiting reconciliation", gateway: "Paper Gateway unavailable",
   window: "Window missed", spread: "Spread too wide", unfilled: "Unfilled", other: "Other skips",
 };
 
@@ -101,6 +101,7 @@ function Discrepancy({ item }: { item: PaperDiscrepancy }) {
 
 function PaperAccount({ v, onReload }: { v: ScoutAgentView; onReload: () => void }) {
   const lane = v.paper?.lane;
+  const priceLabel = (value: number | null) => value == null ? "—" : "$" + fmtMoney(value);
   const actual = lane?.brokerResults;
   const warning = v.paper ? v.paper.routeWarning : "Paper status unavailable";
   const blocked = !!lane?.unresolved;
@@ -120,6 +121,8 @@ function PaperAccount({ v, onReload }: { v: ScoutAgentView; onReload: () => void
           {v.paperMode && <span className="muted">Paper routing {v.paperMode === "follow"
             ? v.paired ? "off until selected" : "follows real routing" : v.paperMode} · Last sync {fmtDateTime(v.lastPaperSync)}</span>}
         </div>
+        {v.paired && !v.readOnlyPreview && v.protection?.issue?.includes("sign-in") &&
+          <p className="scout-exit-note">Open IB Gateway in Paper Trading mode. Wait for a fresh account sync before relying on holdings or stops. Missed entries stay skipped after the morning window.</p>}
         {lane && <>
           {blocked && <div role="alert" className="scout-review">
             <b>New paper entries blocked · {lane.unresolved} to reconcile</b>
@@ -157,19 +160,19 @@ function PaperAccount({ v, onReload }: { v: ScoutAgentView; onReload: () => void
               </div>
               {p.review && <div className="scout-exit-note">{p.review}</div>}
               <div className="scout-paper-line">
-                <span>Shares {p.brokerQty ?? "—"}</span><span>Mark {money(p.mark)}</span>
-                <span>Stop {money(p.brokerStop)}</span>
+                <span>Shares {p.brokerQty ?? "—"}</span><span>Mark {priceLabel(p.mark)}</span>
+                <span>Stop {priceLabel(p.brokerStop)}</span>
                 <span>Distance to stop {money(p.distanceUsd)}</span>
               </div>
               <div className="muted">Session {p.sessions ?? "—"} of {p.horizon}
-                {p.targets.length > 0 && <> · Targets {p.targets.map(value => money(value)).join(" / ")}
+                {p.targets.length > 0 && <> · Targets {p.targets.map(priceLabel).join(" / ")}
                   {p.mark != null && <> · Mark at or above {p.aboveTargets} of {p.targets.length}</>}</>}
               </div>
             </div>)}
             <p className="muted">Distances use the latest available mark. Stop fills can differ. Released holdings have no automatic profit-taking.</p>
           </section>}
           {!!lane.brokerHeld?.length && <div className="muted">
-            Broker stops only · {lane.brokerHeld.map(x => x.ticker + " × " + x.qty + " at " + money(x.price)).join(" · ")}.
+            Broker stops only · {lane.brokerHeld.map(x => x.ticker + " × " + x.qty + " at " + priceLabel(x.price)).join(" · ")}.
             These holdings count toward the position limit. Scout will not replace their stops.
           </div>}
           {actual && <div className="scout-source-summary">

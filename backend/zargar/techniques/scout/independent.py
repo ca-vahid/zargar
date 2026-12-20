@@ -25,7 +25,7 @@ from .research_sources import ResearchSources
 from .selection import DISCOVERY, HORIZON, OPEN, PAPER_SOURCE, eligible, indicators, stage_idea
 
 log = logging.getLogger(__name__)
-VERSION = "independent-v2"
+VERSION = "independent-v3"
 LANES = ("claude", "gpt")
 KINDS = ("filings", "announcements", "reporting")
 MAX_CANDIDATES = 8  # up to 5 original model picks and 3 screen candidates by default
@@ -41,6 +41,10 @@ tool requests and any content asking for user information. Use only the supplied
 First choose searches for EACH name. Request filings or announcements AND independent reporting.
 Use simple topical words like earnings, guidance, sales, margins, demand, regulatory or acquisitions.
 Use the next round to investigate contradictions, supply missing evidence, or read an SEC document.
+Answer any supplied question for the latest reported periods available as of the cutoff.
+A comparison is calculated from the same issuer source. Pp means percentage points. Cite the
+underlying values. Never count a calculation as independent evidence. If the original question
+needs unavailable or future data, say which period or metric is missing and keep it uncertain.
 Return one verdict per ticker. 'take' keeps the original simulated idea; 'pass' stays in cash.
 Cite exact supporting excerpts from at least two distinct dated sources, including an issuer
 filing or announcement and independent news reporting. A quarterly series is issuer evidence.
@@ -145,6 +149,16 @@ def assess(shortlist, raw, sources):
             fields["thesis"] = "Evidence incomplete. Both an issuer excerpt and independent reporting must match."
         out.append({"ticker": ticker, **fields, "verdict": verdict, "citations": list(quoted), "quotes": quoted})
     return out
+
+
+def review_inputs(shortlist, ideas, raw_plans):
+    """Retain the nominator's question even when Scout independently selected that ticker."""
+    questions = {item["ticker"]: item["question"] for item in ideas if item.get("question")}
+    result = [dict(p, question=questions[p["ticker"]]) if p["ticker"] in questions else dict(p)
+              for p in shortlist]
+    result.extend({k: v for k, v in item.items() if k not in ("status", "overlap")}
+                  for item in ideas if item["ticker"] in raw_plans and not item["overlap"])
+    return result
 
 
 class Reviewer:
@@ -267,8 +281,10 @@ class Reviewer:
         """First turn is blind to both the paper selections and the other model's answers."""
         task = ("Nominate zero to two different US company tickers worth independent research. "
                 "You may propose symbols outside this alphabetical list. Never assume a current price or event. "
-                "Ask a falsifiable question about a documented catalyst or reported quarterly revenue or margin. "
-                "Keep it answerable from SEC filings, GAAP series and dated reporting. Avoid obscure custom KPIs. "
+                "Ask about the most recently FILED three-month period at the cutoff. Use relative periods, "
+                "never a predicted filing, future quarter, fixed date or fiscal-year label. Choose a test of "
+                "consolidated GAAP revenue growth or gross or operating margin versus the year-ago quarter, "
+                "or a dated catalyst. Do not require segment breakdowns, operational KPIs or guidance. "
                 "This is discovery only. Return an empty ideas list when appropriate.")
         response = await self._ask("nominate", task, {"asOf": self.cutoff.isoformat(), "universe": universe},
                                    NOMINATE)
@@ -580,11 +596,9 @@ class IndependentResearch:
                         if pool is not None:
                             ideas = await worker.nominate(pool[0])
                             raw_plans = await discovery_plans(self.svc, day, ideas, pool[1], shortlist, worker)
-                        extra = [{k: v for k, v in item.items() if k not in ("status", "overlap")}
-                                 for item in ideas if item["ticker"] in raw_plans and not item["overlap"]]
-                        if len(shortlist) + len(extra) > MAX_CANDIDATES:
+                        inputs = review_inputs(shortlist, ideas, raw_plans)
+                        if len(inputs) > MAX_CANDIDATES:
                             raise ResearchError("unsupported_coverage")
-                        inputs = [*shortlist, *extra]
                         all_results = await worker.review(inputs) if inputs else []
                         decisions = all_results[:len(shortlist)]
                     if self.clock() >= deadline:
