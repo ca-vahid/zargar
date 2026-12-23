@@ -413,6 +413,13 @@ class SnapTradeBroker(Executor):
         tracked = _Tracked(order.id, account_id, client_order_id)
         try:
             async with self._throttle(account_id):
+                if getattr(order, "preflight", None):
+                    try:
+                        order.preflight()
+                    except ValueError:
+                        await self.emit(ExecReport(kind="rejected", order_id=order.id,
+                                                   reason="Market or account changed before sale"))
+                        return
                 result = await self._client.request("POST", path, body)
             self._healthy = True
         except SnapTradeError as exc:

@@ -874,6 +874,10 @@ DEFAULTS: dict[str, Any] = {
     "feed.exchange_bar_hold_seconds": 5,       # hold a quote-sampled 1m bar this long for the exchange bar (Alpaca) to replace it
     "ops.loop_stall_seconds": 2.0,             # event-loop stall watch: log the blocking call site when the loop is silent this long (0 = off)
     "execution.standing_orders.allow_live": False,   # 2026-11-14: the USER's switch - armed standing orders may route to live/paper books
+    "execution.exit_plans.quote_confirmations": 2,
+    "execution.exit_plans.reprice_seconds": 6,
+    "execution.exit_plans.slippage_steps_pct": [0.1, 0.25, 0.5, 1.0, 2.0],
+    "execution.exit_plans.disconnect_alert_seconds": 60,
     "execution.standing_orders.poll_seconds": 5.0,
     "execution.standing_orders.fill_wait_seconds": 60.0,  # an unfilled limit is cancelled and re-priced after this
     "execution.standing_orders.max_attempts": 5,          # placements per order before it gives up

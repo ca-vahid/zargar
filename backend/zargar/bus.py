@@ -68,6 +68,7 @@ class Bus:
 # Well-known topics
 QUOTES = "quotes"          # Quote objects, unconflated (engine consumers)
 EVENTS = "events"          # journaled event dicts (audit/UI)
+EXIT_PLAN = "exit_plan"
 ORDERS = "orders"          # order projection dicts after every change
 EXECUTIONS = "executions"  # execution dicts
 POSITIONS = "positions"    # position projection dicts

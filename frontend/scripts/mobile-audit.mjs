@@ -34,7 +34,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", ".
 const OUT = path.join(ROOT, "frontend", ".mobile-shots");
 fs.mkdirSync(OUT, { recursive: true });
 
-const ROUTES = ["/armed", "/armed/attention", "/trade", "/inbox", "/portfolios", "/", "/options",
+const ROUTES = ["/armed", "/armed/attention", "/standing", "/trade", "/inbox", "/portfolios", "/", "/options",
   "/watchlists", "/ledger", "/journal", "/settings", "/technique",
   "/techniques/scout/agent", "/techniques/scout/lanes", "/techniques/tips",
   "/techniques/options-cartel", "/techniques/options-cartel/armed", "/techniques/options-cartel/history",
@@ -90,6 +90,21 @@ for (const m of MATRIX) {
         if (route === "/techniques/scout/agent") await page.locator(".scout-paper").waitFor({timeout: 5000});
         if (route === "/techniques/tips") await page.locator(".delivery-strip").waitFor({timeout: 5000});
       }
+      // The Scout/Tips profile archives Cartel. Only accept the archive when
+      // the registry explicitly marks this desk retired. Active desks still
+      // have to pass the original validation and settings checks.
+      let archived = false;
+      if (route.startsWith("/techniques/options-cartel")) {
+        const registry = await page.request.get(BASE + "/api/techniques");
+        if (!registry.ok()) throw new Error("Unable to verify desk status");
+        archived = (await registry.json()).some(t => t.page === "options_cartel" && t.retired === true);
+        if (archived) {
+          const region = page.getByRole("region", {name:"Archived technique"});
+          await region.getByRole("button", {name:"Open Scout"}).waitFor({timeout:5000});
+          await region.getByRole("button", {name:"Open Tips"}).waitFor({timeout:5000});
+          if (CARTEL_PLAN || process.env.MOBILE_AUDIT_CARTEL_RUN) throw new Error("A requested active Cartel fixture is archived");
+        }
+      }
       if (CARTEL_PLAN && route === "/techniques/options-cartel/plans") {
         const response = await page.request.get(`${BASE}/api/options-cartel/runs/${encodeURIComponent(CARTEL_PLAN)}`);
         if (!response.ok()) throw new Error("Cartel audit fixture is unavailable");
@@ -104,7 +119,7 @@ for (const m of MATRIX) {
           await page.locator('[aria-label="Saved Cartel chart"] .highcharts-container').scrollIntoViewIfNeeded();
         }
       }
-      if (route === "/techniques/options-cartel/validation") await page.getByText("Compare entry rules", {exact: true}).click();
+      if (!archived && route === "/techniques/options-cartel/validation") await page.getByText("Compare entry rules", {exact: true}).click();
       if (route === "/techniques/options-cartel/history") {
         if (process.env.MOBILE_AUDIT_CARTEL_RUN) {
           const response = await page.request.get(`${BASE}/api/options-cartel/runs/${encodeURIComponent(process.env.MOBILE_AUDIT_CARTEL_RUN)}`);
@@ -121,14 +136,14 @@ for (const m of MATRIX) {
           }
         }
       }
-      if (route === "/techniques/options-cartel/settings") {
+      if (!archived && route === "/techniques/options-cartel/settings") {
         await page.getByText("Scheduled scans and recovery", {exact: true}).click();
         if (process.env.MOBILE_AUDIT_CARTEL_RECORDING === "1") {
           await page.getByText("Option quote recording", {exact:true}).click();
           await page.getByRole("button", {name:"Save recording setting", exact:true}).scrollIntoViewIfNeeded();
         }
       }
-      if (route === "/techniques/options-cartel/validation") {
+      if (!archived && route === "/techniques/options-cartel/validation") {
         if (process.env.MOBILE_AUDIT_CARTEL_INDUSTRY === "1") await page.getByText("Import an industry capture", {exact:true}).click();
         if (process.env.MOBILE_AUDIT_CARTEL_EVIDENCE === "1") {
           await page.getByRole("textbox", {name:"Symbol", exact:true}).fill("MU");

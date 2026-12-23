@@ -1577,6 +1577,49 @@ SCOUT_TABLES = ("scout_filings", "scout_insider_trades", "scout_candidates", "sc
                 "scout_agent_runs", "scout_agent_lessons")
 
 
+class ExitPlan(Base):
+    __tablename__ = "exit_plans"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    active_key: Mapped[str | None] = mapped_column(String(128), unique=True)
+    portfolio_id: Mapped[str] = mapped_column(ForeignKey("portfolios.id"), index=True)
+    symbol: Mapped[str] = mapped_column(String(32), index=True)
+    starting_qty: Mapped[int] = mapped_column(Integer)
+    remaining_qty: Mapped[int] = mapped_column(Integer)
+    cost: Mapped[float] = mapped_column(Float)
+    status: Mapped[str] = mapped_column(String(24), index=True)
+    protection: Mapped[dict] = mapped_column(JSONVariant, default=dict)
+    high_water: Mapped[float | None] = mapped_column(Float)
+    timed_exit: Mapped[dict | None] = mapped_column(JSONVariant)
+    ends: Mapped[str] = mapped_column(String(16))
+    backup_stop_id: Mapped[str | None] = mapped_column(String(64))
+    created_by: Mapped[str] = mapped_column(String(32))
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    state: Mapped[dict] = mapped_column(JSONVariant, default=dict)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class ExitPlanTarget(Base):
+    __tablename__ = "exit_plan_targets"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    plan_id: Mapped[str] = mapped_column(ForeignKey("exit_plans.id"), index=True)
+    price: Mapped[float] = mapped_column(Float)
+    qty: Mapped[int] = mapped_column(Integer)
+    filled_qty: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+
+
+class ExitPlanRequest(Base):
+    __tablename__ = "exit_plan_requests"
+
+    key: Mapped[str] = mapped_column(String(180), primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    plan_id: Mapped[str] = mapped_column(ForeignKey("exit_plans.id"), index=True)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class StandingOrder(Base):
     """The user's own order plan (2026-11-14): "sell my SPCX Monday", "buy ANT when it lists, as much as $8,000
     allows, +10% take profit / -10% stop". Claude drafts it; only the USER arms it (and a real-money book also

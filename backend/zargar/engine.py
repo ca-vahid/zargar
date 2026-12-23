@@ -921,8 +921,8 @@ class Engine:
         return bool(account and account.startswith("DU") and proof.get("account") == account
                     and proof.get("venue") == "ibkr")
 
-    def gateway_block(self, portfolio: dict) -> str | None:
-        """New entries only. Closing orders retain the venue's normal checks."""
+    def gateway_block(self, portfolio: dict, *, reduce_only: bool = False) -> str | None:
+        """Verify gateway identity and sync. RiskGate owns the exit halt policy."""
         if portfolio.get("kind") not in ("live", "paper") or portfolio.get("venue") == "snaptrade":
             return None
         if not self._paired:
@@ -933,9 +933,10 @@ class Engine:
         from .brokers.sim import SimQuoteFeed
         if self.config.quote_source == "sim" or isinstance(self.feed, SimQuoteFeed):
             return "Broker entries require a real market data feed"
-        halt = self.trading_halted(portfolio["id"])
-        if halt:
-            return halt
+        if not reduce_only:
+            halt = self.trading_halted(portfolio["id"])
+            if halt:
+                return halt
         paper = portfolio["kind"] == "paper"
         binding = "ibkr.paper_portfolio_id" if paper else "ibkr.portfolio_id"
         broker = self.executor_for(portfolio)

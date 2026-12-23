@@ -21,6 +21,7 @@ log = logging.getLogger("zargar.ws")
 
 TOPIC_TO_TYPE = {
     topics.ORDERS: "order",
+    topics.EXIT_PLAN: "exit_plan",
     topics.EXECUTIONS: "execution",
     topics.POSITIONS: "position",
     topics.PORTFOLIO: "portfolio",

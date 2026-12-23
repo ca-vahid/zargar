@@ -110,9 +110,13 @@ export function connectWS() {
     switch (data.t) {
       case "snapshot":
         s.applySnapshot(data.d);
+        window.dispatchEvent(new Event("exit-refresh"));
         break;
       case "quotes":
         queueQuotes(data.d);
+        break;
+      case "exit_plan":
+        window.dispatchEvent(new CustomEvent("exit-update", { detail: data.d }));
         break;
       case "order":
         s.applyOrder(data.d);

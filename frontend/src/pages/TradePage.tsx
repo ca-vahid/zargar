@@ -1,3 +1,4 @@
+import { HoldingExits } from "../components/ExitPlans";
 import { useEffect, useMemo, useState } from "react";
 import { Blotter } from "../components/Blotter";
 import { IconCandles, IconLine, IconWarn } from "../components/icons";
@@ -170,6 +171,7 @@ export function TradePage() {
             indicators={indicators.slice(0, 1)} showVolume={false}
             view={view} session={chSession} armed={armedPlan} avgCost={position} phone />
         </div>
+        <HoldingExits symbol={symbol} />
         <Blotter />
         <div className="trade-phone-bar">
           {position && <span className="trade-phone-pos">{position.qty > 0 ? "long" : "short"} {Math.abs(position.qty)} @ {fmtMoney(position.price)}</span>}
@@ -199,6 +201,7 @@ export function TradePage() {
     <div className={`trade-grid ${ticketCollapsed ? "trade-grid--tc" : ""}`}>
       <div className="panel chart-area">
         <div className="quote-head">
+          <HoldingExits symbol={symbol} />
           {canGoBack() && (
             <button type="button" className="ghost-btn trade-back" onClick={() => window.history.back()}
               title="Back to the page you came from" aria-label="Back">←</button>

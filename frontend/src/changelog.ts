@@ -4,7 +4,7 @@
 // commit log); every release bumps APP_VERSION here AND in package.json,
 // backend/zargar/__init__.py and backend/pyproject.toml.
 
-export const APP_VERSION = "0.9.85";
+export const APP_VERSION = "0.9.86";
 
 export type ChangeTag = "major" | "new" | "improved" | "fixed" | "security";
 
@@ -17,6 +17,11 @@ export interface Release {
 }
 
 export const CHANGELOG: Release[] = [
+  {version:"0.9.86",date:"2026-12-23",title:"Exit plans for held stocks",items:[
+    {tag:"new",text:"Protect / Sell combines targets, a floor or trailing protection and an optional timed exit. Choose today or until stopped."},
+    {tag:"fixed",text:"Stock sales now reserve shares across order sources, including orders awaiting broker confirmation."},
+    {tag:"improved",text:"Delegated buys count invested cost and outstanding commitments. Confirmed sales restore room at cost."},
+  ]},
   {version:"0.9.85",date:"2026-12-19",title:"Scout session review and connection checks",items:[
     {tag:"fixed",text:"Exclude skipped and mismatched comparisons immediately. The Lab shows paper, standard and trailing results separately for each stock."},
     {tag:"improved",text:"Independent reviews retain each model’s question when a stock overlaps the paper list. Compare reported quarters on the same basis."},

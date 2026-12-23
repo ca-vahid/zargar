@@ -1,3 +1,4 @@
+import { HoldingExits } from "../components/ExitPlans";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { fmtDateTime } from "../lib/format";
@@ -121,7 +122,7 @@ export function ArmedPage() {
           </div>
         </div>
         {sub === "attention" && <AttentionReview plans={attention} refresh={refresh} error={refreshError} loading={refreshing}/>}
-        {sub === "live" && <NowView />}
+        {sub === "live" && <><HoldingExits /><NowView /></>}
         {sub === "history" && <PhoneHistory history={history} pmap={pmap} />}
         {sub === "history" && <MissedByBugPanel />}
       </div>

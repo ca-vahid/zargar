@@ -1,3 +1,4 @@
+import { ExitHost } from "./components/ExitPlans";
 import { StandingPage } from "./pages/StandingPage";
 import { useWorkspace } from "./lib/workspace";
 import { lazy, Suspense, useEffect, useState } from "react";
@@ -196,6 +197,7 @@ export default function App() {
           </PageErrorBoundary>
         </div>
       </div>
+      <ExitHost />
       <Toasts />
       {isPhone && <TabBar />}
     </div>

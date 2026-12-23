@@ -155,10 +155,14 @@ def conditions_met(c: dict, q, now: dt.datetime) -> tuple[bool, str]:
 
 class StandingOrderService:
     def __init__(self, engine) -> None:
+        import asyncio
         self.engine = engine
+        self._arm_lock = asyncio.Lock()
         self._task = None
         self._alerted: set[str] = set()
         self._refreshed_at: dict[str, float] = {}
+        from .exit_plans import ExitPlans
+        self.exit_plans = ExitPlans(self)
         self._watched: set[str] = set()
         self._cancel_retry: dict[str, float] = {}
 
@@ -313,19 +317,10 @@ class StandingOrderService:
         return None
 
     async def _committed(self, did: str) -> float:
-        """Buy money this delegation has armed: filled notional, plus the bound of what is still open."""
-        tag = f"claude:delegation:{did}"
+        """Reserve open commitments plus FIFO cost still invested, never sale proceeds."""
+        from .delegation_cost import committed
         async with self.engine.sf() as session:
-            rows = (await session.execute(select(StandingOrder).where(StandingOrder.armed_by == tag,
-                                                                      StandingOrder.side == "BUY"))).scalars().all()
-        total = 0.0
-        for r in rows:
-            filled = float(r.filled_qty or 0) * float(r.avg_fill_price or 0)
-            if r.status in OPEN:
-                total += max(filled, self.buy_notional(r) or 0.0)
-            else:
-                total += filled
-        return round(total, 2)
+            return await committed(session, did, OPEN, self.buy_notional)
 
     async def _delegation_dict(self, d: StandingDelegation) -> dict:
         return {"id": d.id, "portfolioIds": list(d.portfolio_ids or []), "startsAt": d.starts_at.isoformat(),
@@ -477,12 +472,21 @@ class StandingOrderService:
 
     # ------------------------------------------------------------------ arming
     async def arm(self, oid: str, confirm: str, *, armed_by: str | None = None) -> dict:
+        async with self._arm_lock:
+            return await self._arm(oid, confirm, armed_by=armed_by)
+
+    async def _arm(self, oid, confirm, *, armed_by=None):
         """Internal callers identify repairs or a separately authorized one-shot Scout grant."""
         armed_by = armed_by or "user"
         async with self.engine.sf() as session:
             row = await session.get(StandingOrder, oid)
             if row is None:
                 raise ValueError("no such standing order")
+            if row.side == "SELL":
+                from ..models import ExitPlan
+                if await session.scalar(select(ExitPlan.id).where(
+                        ExitPlan.active_key == row.portfolio_id + ":" + row.symbol)):
+                    raise ValueError("This stock has an exit plan. Edit its targets there.")
             if row.status != "draft":
                 raise ValueError(f"only a draft can be armed (this one is {row.status})")
             if armed_by.startswith("scout:"):
@@ -573,7 +577,10 @@ class StandingOrderService:
         return {"planId": plan_id, "planName": name, "armConfirm": confirm_phrase(plan_id), "orders": made}
 
     async def arm_plan(self, plan_id: str, confirm: str) -> dict:
-        """The user's one click: arms every draft of the plan, or none (each passes the same gates as arm())."""
+        async with self._arm_lock:
+            return await self._arm_plan(plan_id, confirm)
+
+    async def _arm_plan(self, plan_id, confirm):
         delegated = confirm.strip().startswith("DELEGATED ")
         if not delegated and confirm.strip() != confirm_phrase(plan_id):
             raise ValueError("confirm phrase does not match this plan")
@@ -596,7 +603,7 @@ class StandingOrderService:
             d = await self._delegation_for(confirm)
             if d is not None and (await self._committed(d.id)) + plan_cost > d.max_total_notional + 1e-6:
                 raise ValueError("this plan's buys together exceed the delegation's total cap")
-        armed = [await self.arm(r.id, confirm.strip() if delegated else confirm_phrase(r.id)) for r in drafts]
+        armed = [await self._arm(r.id, confirm.strip() if delegated else confirm_phrase(r.id)) for r in drafts]
         return {"planId": plan_id, "armed": armed}
 
     async def disarm(self, oid: str) -> dict:
@@ -679,6 +686,7 @@ class StandingOrderService:
             self._task = asyncio.create_task(self._loop(), name="standing-orders")
 
     async def stop(self) -> None:
+        await self.exit_plans.stop()
         if self._task is not None:
             self._task.cancel()
             with contextlib.suppress(BaseException):
@@ -882,7 +890,16 @@ class StandingOrderService:
             if row is None:
                 return
         else:
-            row = await self._update(row.id, status="placing", attempts=[*(row.attempts or []), attempt])
+            from sqlalchemy import update
+            async with self.engine.sf() as session:
+                claim = await session.execute(update(StandingOrder).where(
+                    StandingOrder.id == row.id, StandingOrder.status == "armed",
+                    StandingOrder.order_id.is_(None)).values(
+                        status="placing", attempts=[*(row.attempts or []), attempt]).returning(StandingOrder))
+                row = claim.scalar_one_or_none()
+                await session.commit()
+            if row is None:
+                return
         try:
             if (row.armed_by or "").startswith("scout:"):
                 if qty != 1 or row.filled_qty:
@@ -1114,5 +1131,7 @@ class StandingOrderService:
 async def attach(engine) -> StandingOrderService:
     svc = StandingOrderService(engine)
     engine.standing_orders = svc
+    if not getattr(engine, "read_only_preview", False):
+        await svc.exit_plans.start()
     svc.start()
     return svc

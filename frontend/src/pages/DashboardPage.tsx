@@ -1,3 +1,4 @@
+import { ProtectSell } from "../components/ExitPlans";
 import { useEffect, useMemo, useRef, useState } from "react";
 import Highcharts from "highcharts/esm/highstock.js";
 import { api } from "../lib/api";
@@ -1033,13 +1034,13 @@ function HoldingsWidget() {
     // per (symbol, book) and names its book — "which desk is holding this?" is
     // the question the split exists to answer.
     const fold = (real: boolean) => {
-      const by = new Map<string, { symbol: string; book: string; qty: number; value: number; pnl: number }>();
+      const by = new Map<string, { pid: string; symbol: string; book: string; qty: number; value: number; pnl: number }>();
       for (const p of Object.values(positionsMap)) {
         const kind = kindOf[p.portfolioId];
         if (!wsOk(kind) || isRealBook(kind) !== real || Math.abs(p.qty) < 1e-9) continue;
         const book = nameOf[p.portfolioId] ?? "—";
-        const k = `${p.symbol}@${book}`;
-        const cur = by.get(k) ?? { symbol: p.symbol, book, qty: 0, value: 0, pnl: 0 };
+        const k = `${p.symbol}@${p.portfolioId}`;
+        const cur = by.get(k) ?? { pid:p.portfolioId, symbol: p.symbol, book, qty: 0, value: 0, pnl: 0 };
         cur.qty += p.qty;
         cur.value += p.marketValue ?? 0;
         cur.pnl += p.unrealizedPnl ?? 0;
@@ -1080,7 +1081,7 @@ function HoldingsWidget() {
           const occ = parseOcc(h.symbol);
           const short = h.qty < 0;
           return (
-            <button key={`${h.symbol}@${h.book}`} className="dash-hold" onClick={() => openTrade(occ?.underlying ?? h.symbol)}
+            <div key={`${h.symbol}@${h.pid}`}><button className="dash-hold" onClick={() => openTrade(occ?.underlying ?? h.symbol)}
               title={`Open ${occ?.underlying ?? h.symbol} on the Trade page`}>
               <SymIcon sym={occ?.underlying ?? h.symbol} size={20} />
               <span className="dash-hold-sym">{occ?.display ?? h.symbol}
@@ -1090,6 +1091,7 @@ function HoldingsWidget() {
               <span className={`dash-hold-pnl ${h.pnl >= 0 ? "pos" : "neg"}`}>
                 {h.pnl >= 0 ? "+" : "−"}{fmtCcy(Math.abs(h.pnl), "USD")}</span>
             </button>
+            {!occ && !short && <ProtectSell pid={h.pid} symbol={h.symbol} />}</div>
           );
         })}
         {rows.length > CAP && (

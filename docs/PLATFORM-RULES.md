@@ -12,6 +12,14 @@ runtime ones to `execution.*`).
 
 ## 1. Invariants (the runner core is deliberately un-hookable here)
 
+### Stock exit reservations and ownership (2026-12-23)
+
+- The ANT regression in `test_exit_plans.py` admitted 150 shares of simultaneous sales against 100 held before the fix. Serialize stock sells by portfolio and symbol, reserve all outstanding shares through final broker evidence and recheck at submission. RiskGate also bounds a reducing sale by the holding. A cancel request alone releases no quantity.
+- A personal stock Exit Plan holds the exit authority until stopped and reconciled. Do not place a parallel standing sale or adopt the stock into another manager. The existing broker switch stays in force. See [Exit Plans](EXIT-PLANS.md) for recovery, opt-in conversion and the venue evidence gate.
+- Shared `execution.exit_plans` settings default to two qualifying floor quotes at least one second apart, a six-second reprice interval, slippage steps of 0.1, 0.25, 0.5, 1 and 2 percent, and a 60-second disconnect alert. A regular-session opening gap on an overnight plan can trigger immediately.
+- Delegated buying power reserves remaining invested cost and unfilled commitments. Match actual stock executions in FIFO order per portfolio and symbol, including non-delegated lots. A sale releases only the cost of matched delegated shares. The per-order bound, expiry and user-set investment cap still apply.
+
+
 1. **Every order goes through `OrderManager.place()` → `RiskGate.evaluate()`.** No technique gets
    another path; the kill switch is honoured before any submission. Exits are **reduce-only** and a
    halt, a cap or the rate window can never trap them (`risk.halt_allows_exits`).

@@ -1,3 +1,4 @@
+import { ProtectSell, HoldingExits } from "../components/ExitPlans";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../lib/api";
 import { useStore } from "../store";
@@ -210,6 +211,9 @@ export function StandingPage() {
                       )}
                     </td>
                     <td><span className="so-actions">
+                      {o.status === "armed" && o.side === "SELL" && <ProtectSell pid={o.portfolioId} symbol={o.symbol}
+                        convert={(orders ?? []).filter(x=>x.portfolioId===o.portfolioId && x.symbol===o.symbol && x.side==="SELL" && x.status==="armed")
+                          .map(x=>({price:String(x.minPrice ?? ""),qty:String(x.qty ?? "")}))} />}
                       {!history && <button className="link-btn" disabled={!!busy} title="Dry-run the risk checks at today's quote (no order sent)"
                         onClick={() => act(`pf:${o.id}`, async () => {
                           const r = await api.post<Preflight>(`/api/standing/${o.id}/preflight`);
@@ -242,7 +246,7 @@ export function StandingPage() {
       <span className="status-pill wait">Claude may arm</span>
       <div className="so-switch-text">
         Until <b>{endLabel(activeDelegation.endsAt)}</b> on {activeDelegation.portfolioIds.map((p) => accountOf(p).name).join(", ")}.
-        {" "}Buys up to {money(activeDelegation.maxOrderNotional)} each, {money(activeDelegation.committed)} of {money(activeDelegation.maxTotalNotional)} used.
+        {" "}Buys up to {money(activeDelegation.maxOrderNotional)} each, {money(activeDelegation.committed)} of {money(activeDelegation.maxTotalNotional)} invested or committed. Confirmed sales restore room at cost.
         {" "}You get a push for every order Claude arms.
       </div>
       <button className="danger-btn" disabled={!!busy}
@@ -275,13 +279,13 @@ export function StandingPage() {
         </div>
         <label>Max per buy</label>
         <input type="number" min={1} value={dPer} onChange={(e) => setDPer(e.target.value)} />
-        <label>Max total buys</label>
+        <label>Max invested</label>
         <input type="number" min={1} value={dTotal} onChange={(e) => setDTotal(e.target.value)} />
       </div>
       <div className="so-confirm-actions">
         {dConfirm ? (
           <>
-            <span className="so-warn-line">Claude will be able to place real-money buys up to {money(Number(dTotal) || 0)} in total. Sure?</span>
+            <span className="so-warn-line">Claude will be able to place real-money buys up to {money(Number(dTotal) || 0)} invested at once, including open commitments. Confirmed sales restore room at cost. Sure?</span>
             <button className="primary-btn" disabled={!!busy || dAccounts.length === 0} onClick={() => act("delegate", async () => {
               await api.post("/api/standing/delegations", {
                 portfolioIds: dAccounts, endsAt: windowEnd(dWindow, dDate), maxOrderNotional: Number(dPer),
@@ -338,6 +342,7 @@ export function StandingPage() {
       </div>
 
       {delegationCard}
+      <HoldingExits board />
 
       <TradeCheckBox />
 

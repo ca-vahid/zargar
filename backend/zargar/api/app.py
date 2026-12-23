@@ -700,6 +700,8 @@ def create_app(config: AppConfig, engine: Engine | None = None) -> FastAPI:
 
     from .routes_standing import build_standing_routes
     build_standing_routes(app, eng, auth, config)
+    from .routes_exit_plans import build_exit_routes
+    build_exit_routes(app, eng, auth)
 
     from .routes_questions import build_question_routes
     build_question_routes(app, eng, auth, config)

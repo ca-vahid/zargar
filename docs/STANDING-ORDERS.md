@@ -1,5 +1,7 @@
 # Standing orders (built 2026-11-14, v0.9.50)
 
+For combined sales, see [Exit Plans](EXIT-PLANS.md). Use one plan per stock and account. Existing standing sales remain independent until the owner explicitly replaces them. A plan does not inherit a standing sale's timing automatically.
+
 The user's own order plans, executed by the app after **the user** arms them. First use: the ANT IPO week
 (test sells/buys Mon 2026-11-16 on Webull + Wealthsimple; ANT buys Thu 2026-11-19, +10% take profit / -10% stop).
 
@@ -62,7 +64,8 @@ confirm `DELEGATED <id[:8]>` - the user's chat plans, repairs of failed orders, 
 listen to scout and you do the trading"). The APP enforces on every delegated arm: the delegation is active (not
 revoked/expired), the account is covered, the order expires inside the window, a buy has a budget or a max price, the
 buy's bound is within the per-order cap, and everything armed under the delegation stays within the total cap (open
-orders count at their bound, finished ones at filled notional; a plan is checked as a whole, all or nothing). Each
+orders reserve their remaining commitments, filled shares count at remaining FIFO cost, and confirmed sales restore
+only the cost of matched delegated shares). The cap is checked for a whole plan before arming. Each
 delegated arm is stamped `armedBy=claude:delegation:<id>`, journaled and pushed to the user. Revoke stops new
 delegated arms (working orders carry on). Never under delegation: `allow_live`, risk caps, kill switch, cash/FX,
 account links. Rows: `standing_delegations`.

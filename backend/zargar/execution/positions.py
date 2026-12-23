@@ -721,6 +721,21 @@ class PositionManager:
                                 "guard is a decision, not a default)")
         return problems
 
+    async def _claim_exits(self, p, spec):
+        """Serialize initial ownership with standing sells and Exit Plan creation."""
+        from ..models import ExitPlan
+        service = getattr(self.engine, "standing_orders", None)
+        stocks = {str(x["symbol"]).upper() for x in spec["legs"] if x.get("secType","STK") == "STK"}
+        if not stocks or not getattr(service, "exit_plans", None):
+            return await self._persist(p)
+        async with service._arm_lock:
+            async with self.engine.sf() as session:
+                if await session.scalar(select(ExitPlan.id).where(
+                        ExitPlan.portfolio_id == p.portfolio_id, ExitPlan.symbol.in_(stocks),
+                        ExitPlan.active_key.is_not(None))):
+                    raise ValueError("An Exit Plan already controls this holding.")
+            await self._persist(p)
+
     async def open(self, spec: dict) -> dict:
         """Place the entry legs and manage the result. Write-ahead: the position
         row exists (status=opening) before any order. Legs the risk gate rejects
@@ -743,7 +758,7 @@ class PositionManager:
             opened_ms=self.now_ms(),
         )
         p.state = PolicyState(stop=stop_price(p.policy, PolicyState()))
-        await self._persist(p)                          # write-ahead
+        await self._claim_exits(p, spec)                # write-ahead
         self._pos[p.id] = p
         filled: list[Leg] = []
         for legspec in spec["legs"]:
@@ -817,11 +832,8 @@ class PositionManager:
         p.extras = dict(spec.get("extras") or {})
         p.entry_mark = spec.get("entryMark", self._entry_mark(p))
         p.sessions_seen = [session_date(self.now_ms())]
-        if not p.policy.get("adapter"):
-            self._pos[p.id] = p
-        await self._persist(p)
-        if p.policy.get("adapter"):
-            self._pos[p.id] = p
+        await self._claim_exits(p, spec)
+        self._pos[p.id] = p
         await self._journal(POSITION_ADOPTED, p, {"legs": [l.to_dict() for l in p.legs], "policy": p.policy})
         # the underlying's bars/quotes drive the stop; the legs' quotes drive
         # the premium stop — both must be flowing from the moment we manage

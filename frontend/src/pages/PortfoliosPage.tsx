@@ -1,3 +1,4 @@
+import { ProtectSell } from "../components/ExitPlans";
 import { useWorkspace } from "../lib/workspace";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import Highcharts from "highcharts/esm/highstock.js";
@@ -100,7 +101,7 @@ const EnginePosRow = memo(function EnginePosRow({ pos }: { pos: Position }) {
   return (
     <tr onClick={() => openTrade(underlying)} style={{ cursor: "pointer" }}
       title={`Open ${underlying} in Trade`}>
-      <td className="sym-cell"><SymIcon sym={underlying} size={18} />{pos.option?.display ?? symbolLabel(pos.symbol)}</td>
+      <td className="sym-cell"><SymIcon sym={underlying} size={18} />{pos.option?.display ?? symbolLabel(pos.symbol)}{pos.secType==="STK" && <ProtectSell pid={pos.portfolioId} symbol={pos.symbol} />}</td>
       <td className="num">{fmtQty(pos.qty)}</td>
       <td className="num">{fmtMoney(pos.avgCost)}</td>
       <td className="num">{live > 0 ? fmtMoney(live) : "—"}</td>
@@ -483,9 +484,10 @@ function ShadowBooksPanel({ books: allBooks, byPortfolio, hidden, onToggle }: {
 
 /** Live-priced row: the sync price is only the fallback — quotes stream in. */
 const LiveBrokerageRow = memo(function LiveBrokerageRow({
-  pos,
+  pid, pos,
   accountCurrency,
 }: {
+  pid: string;
   pos: BrokeragePosition;
   accountCurrency: string;
 }) {
@@ -499,7 +501,7 @@ const LiveBrokerageRow = memo(function LiveBrokerageRow({
   return (
     <tr onClick={() => openTrade(pos.symbol)} style={{ cursor: "pointer" }}
       title={`Open ${pos.symbol} in Trade - prices in ${ccy}`}>
-      <td className="sym-cell">{pos.symbol}{ccy !== disp && <span className="ccy-tag">{ccy}</span>}</td>
+      <td className="sym-cell">{pos.symbol}{ccy !== disp && <span className="ccy-tag">{ccy}</span>}<ProtectSell pid={pid} symbol={pos.symbol} /></td>
       <td className="num">{fmtQty(pos.qty)}</td>
       <td className="num">{fmtMoney(pos.avgCost)}</td>
       <td className="num"><LivePrice symbol={pos.symbol} fallback={live || undefined} /></td>
@@ -511,14 +513,14 @@ const LiveBrokerageRow = memo(function LiveBrokerageRow({
   );
 });
 
-const BrokeragePosCard = memo(function BrokeragePosCard({ pos, accountCurrency }: { pos: BrokeragePosition; accountCurrency: string }) {
+const BrokeragePosCard = memo(function BrokeragePosCard({ pid,pos, accountCurrency }: { pid:string; pos: BrokeragePosition; accountCurrency: string }) {
   const quote = useQuote(pos.symbol);
   const openTrade = useStore((s) => s.openTrade);
   const live = quote?.last && quote.last > 0 ? quote.last : pos.price ?? 0;
   const ccy = pos.currency ?? accountCurrency;
   const pnlPct = pos.avgCost > 0 ? (live / pos.avgCost - 1) * 100 : null;
   return (
-    <button type="button" className="bl-card" onClick={() => openTrade(pos.symbol)}>
+    <div><button type="button" className="bl-card" onClick={() => openTrade(pos.symbol)}>
       <span className="bl-card-l">
         <span className="bl-card-sym">{pos.symbol}</span>
         <span className="bl-card-sub">{fmtQty(pos.qty)} @ {fmtMoney(pos.avgCost)}</span>
@@ -528,7 +530,7 @@ const BrokeragePosCard = memo(function BrokeragePosCard({ pos, accountCurrency }
         {pnlPct !== null && <ValuePill value={pnlPct} text={fmtPct(pnlPct)} />}
         <span className="bl-card-sub">{live ? fmtCcy(pos.qty * live, ccy) : "—"}</span>
       </span>
-    </button>
+    </button><ProtectSell pid={pid} symbol={pos.symbol} /></div>
   );
 });
 
@@ -607,7 +609,7 @@ function BrokerageSection({
               <div className="metric-sub">{provider.disabled || a.stale || !a.syncedAt ? "No verified holdings available" : "no positions"}</div>
             ) : isPhone ? (
               <div className="bl-cards" style={{ padding: 0 }}>
-                {a.positions.map((pos) => <BrokeragePosCard key={pos.symbol} pos={pos} accountCurrency={a.currency} />)}
+                {a.positions.map((pos) => <BrokeragePosCard pid={a.portfolioId} key={pos.symbol} pos={pos} accountCurrency={a.currency} />)}
               </div>
             ) : (
               <div className="scroll-x">
@@ -621,7 +623,7 @@ function BrokerageSection({
                   </thead>
                   <tbody>
                     {a.positions.map((pos) => (
-                      <LiveBrokerageRow key={pos.symbol} pos={pos}
+                      <LiveBrokerageRow pid={a.portfolioId} key={pos.symbol} pos={pos}
                         accountCurrency={a.currency} />
                     ))}
                   </tbody>
@@ -651,7 +653,7 @@ const IbkrPosRow = memo(function IbkrPosRow({ pos }: { pos: Position }) {
   return (
     <tr onClick={() => openTrade(underlying)} style={{ cursor: "pointer" }}
       title={`Open ${underlying} in Trade - prices in ${ccy}`}>
-      <td className="sym-cell"><SymIcon sym={underlying} size={18} />{pos.option?.display ?? symbolLabel(pos.symbol)}
+      <td className="sym-cell"><SymIcon sym={underlying} size={18} />{pos.option?.display ?? symbolLabel(pos.symbol)}{pos.secType==="STK" && <ProtectSell pid={pos.portfolioId} symbol={pos.symbol} />}
         {ccy !== disp && <span className="ccy-tag">{ccy}</span>}</td>
       <td className="num">{fmtQty(pos.qty)}</td>
       <td className="num">{fmtMoney(pos.avgCost)}</td>
