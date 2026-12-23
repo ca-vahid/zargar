@@ -461,7 +461,11 @@ class PositionKeeper:
             row = Position(portfolio_id=portfolio_id, symbol=symbol, sec_type=sec_type)
             session.add(row)
         row.qty, row.avg_cost, row.realized_pnl = pos["qty"], pos["avgCost"], pos["realizedPnl"]
-        pf_row.cash -= signed * price * mult + commission
+        # 2026-12-23: price and commission are in the INSTRUMENT's currency, cash is in the BOOK's. Selling 52 ANT
+        # (US$7,934) on the CAD Webull book credited C$7,934: equity fell C$3,400 at the fill, "today" read red on
+        # an up day, and the next broker sync booked the missing FX as an anchor shift instead of a correction.
+        base = str(self._portfolios[portfolio_id].get("baseCurrency") or "USD").upper()
+        pf_row.cash -= self.fx.convert(signed * price * mult + commission, self._pos_currency(pos), base)
         evt = self._journal.stage(session, ev.POSITION_UPDATED,
             {"symbol": symbol, "qty": pos["qty"], "avgCost": round(pos["avgCost"], 4),
              "realizedDelta": round(realized_delta, 2), "commission": commission},
