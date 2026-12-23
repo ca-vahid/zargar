@@ -540,8 +540,8 @@ class RiskGate:
 
     def _evaluate_reduce_only(self, intent, symbol: str, is_option: bool) -> RiskVerdict:
         """Safety-only checks for an exit that reduces exposure. The kill switch
-        applies only if `risk.halt_allows_exits` is off; instrument-halt and a
-        parseable option symbol are the only hard blocks."""
+        applies only if `risk.halt_allows_exits` is off. Stock sells also
+        require held shares, independent of the manager reservation check."""
         s = self._settings
         checks: list[RiskCheck] = []
         halt_allows_exits = bool(s.get("risk.halt_allows_exits", True))
@@ -559,6 +559,10 @@ class RiskGate:
             "book_pause", pause is None or halt_allows_exits,
             "" if pause is None or halt_allows_exits
             else f"book paused and risk.halt_allows_exits is off: {pause.get('reason')}"))
+        if not is_option and intent.side == "SELL" and intent.sec_type == "STK":
+            held = self._positions.position_qty(intent.portfolio_id, symbol, "STK")
+            checks.append(RiskCheck("reduce_quantity", 0 < intent.qty <= max(0, held) + 1e-9,
+                                    "Sale would exceed this holding"))
         quote = self._quotes.get(symbol)
         if quote is not None:
             checks.append(RiskCheck("not_halted", not quote.halted,

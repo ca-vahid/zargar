@@ -11,6 +11,7 @@ import contextlib
 import datetime as dt
 import inspect
 import logging
+import math
 from collections.abc import Callable
 
 from pydantic import BaseModel, Field, field_validator
@@ -209,6 +210,7 @@ class OrderManager:
         self._executor_for = executor_for
         self._ensure_symbol = ensure_symbol
         self._report_lock = asyncio.Lock()
+        self._sell_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self.retired = frozenset()
         self.paired = False
         self.gateway_block = lambda portfolio: None
@@ -224,11 +226,7 @@ class OrderManager:
         return max(0.0, float(self._positions.position_qty(portfolio_id, sym, sec_type) or 0.0))
 
     async def _shadow_sell_room(self, portfolio_id: str, symbol: str, sec_type: str) -> float:
-        """W1.8: what a shadow book can sell of a symbol at placement — the
-        held long quantity. Resting sells are deliberately NOT subtracted: an
-        exit manager's stop must never be refused because a target limit is
-        resting; a second fill past the lot is clamped at fill time instead
-        (`_shadow_clamp_fill`) and a flat lot cancels its resting sells."""
+        """Clamp shadow closes to holdings before the shared reservation check."""
         return self._held_long(portfolio_id, symbol, sec_type)
 
     def option_action(self, portfolio_id: str, symbol: str, side: str, qty: float) -> str:
@@ -293,8 +291,47 @@ class OrderManager:
             return f"trading.mode={mode} blocks orders on a '{kind}' portfolio"
         return self.gateway_block(portfolio)
 
-    async def place(self, intent: OrderIntent, *, before_submit: Callable[[], None] | None = None) -> dict:
+    def sell_lock(self, pid: str, symbol: str):
+        return self._sell_locks.setdefault((pid, symbol.upper()), asyncio.Lock())
+
+    async def sell_available(self, pid: str, symbol: str, exclude=None) -> float:
+        """Uncertain, NEW and cancel-pending sells retain their unfilled shares."""
+        terminal = [s.value for s in OrderStatus if s.is_terminal]
+        async with self._report_lock, self._sf() as session:
+            sells = (await session.execute(select(Order.id, Order.qty, Order.filled_qty).where(
+                Order.portfolio_id == pid, Order.symbol == symbol, Order.sec_type == "STK",
+                Order.side == "SELL", Order.status.notin_(terminal)))).all()
+            reserved = sum(max(0, qty - (filled or 0)) for oid, qty, filled in sells if oid != exclude)
+            return max(0.0, self._held_long(pid, symbol, "STK") - reserved)
+
+    async def place(self, intent: OrderIntent, *, before_submit: Callable[[], None] | None = None,
+                    exit_order_id: str | None = None) -> dict:
+        if exit_order_id and not (intent.source == "exit_plan" and intent.side == "SELL"
+                                  and intent.sec_type == "STK" and intent.reduce_only):
+            raise ValueError("Invalid exit intent")
         await self._ensure_symbol(intent.symbol)
+        if intent.sec_type == "STK" and intent.side == "SELL":
+            async with self.sell_lock(intent.portfolio_id, intent.symbol):
+                # Shadow time sweeps historically closed through both resting
+                # bracket children. Retire those simulated legs first. Dry runs,
+                # partial closes and broker accounts never cancel other orders.
+                if (intent.reduce_only and not intent.dry_run and intent.order_type == "MKT"
+                        and (self._positions.portfolio(intent.portfolio_id) or {}).get("kind") == "shadow"
+                        and intent.qty >= self._held_long(intent.portfolio_id, intent.symbol, "STK")):
+                    async with self._sf() as session:
+                        children = list(await session.scalars(select(Order.id).where(
+                            Order.portfolio_id == intent.portfolio_id, Order.symbol == intent.symbol,
+                            Order.side == "SELL", Order.sec_type == "STK", Order.source == "bracket",
+                            Order.parent_id.is_not(None), Order.status.in_(OPEN_STATUSES))))
+                    for child in children:
+                        await self.cancel(child)
+                room = await self.sell_available(intent.portfolio_id, intent.symbol)
+                if intent.reduce_only and intent.source in ("standing", "exit_plan") and 1 <= room < intent.qty:
+                    intent = intent.model_copy(update={"qty": float(math.floor(room))})
+                return await self._place_locked(intent, before_submit, room, exit_order_id)
+        return await self._place_locked(intent, before_submit)
+
+    async def _place_locked(self, intent, before_submit, sell_room=None, exit_order_id=None) -> dict:
         portfolio = self._positions.portfolio(intent.portfolio_id)
         if portfolio is None:
             raise ValueError(f"unknown portfolio: {intent.portfolio_id}")
@@ -336,7 +373,7 @@ class OrderManager:
                 shadow_capped_from = float(intent.qty)
                 intent = intent.model_copy(update={"qty": float(room)})
         order = Order(
-            id=new_id(),
+            id=exit_order_id or new_id(),
             portfolio_id=intent.portfolio_id,
             symbol=intent.symbol,
             sec_type=intent.sec_type,
@@ -376,6 +413,10 @@ class OrderManager:
         class _P:  # RiskGate expects .kind
             kind = portfolio["kind"]
         verdict = await self._risk.evaluate(intent, _P)
+        if sell_room is not None and intent.qty > sell_room + 1e-9:
+            from .risk import RiskCheck, RiskVerdict
+            verdict = RiskVerdict(passed=False, checks=[*verdict.checks, RiskCheck(
+                "sell_available", False, f"Only {sell_room:g} uncommitted shares available")])
         await self._journal.append(
             ev.RISK_CHECK_PASSED if verdict.passed else ev.RISK_CHECK_FAILED,
             verdict.to_dict(),
@@ -457,7 +498,12 @@ class OrderManager:
             if block:
                 return await self._transition(order.id, OrderStatus.REJECTED_RISK, ev.ORDER_REJECTED,
                                               reject_reason=block)
-        if before_submit is not None and not intent.reduce_only:
+        if sell_room is not None:
+            available = await self.sell_available(intent.portfolio_id, intent.symbol, order.id)
+            if intent.qty > available + 1e-9:
+                return await self._transition(order.id, OrderStatus.REJECTED_RISK, ev.ORDER_REJECTED,
+                                              reject_reason="Available shares changed before submission")
+        if before_submit is not None and (not intent.reduce_only or intent.source == "exit_plan"):
             try:
                 checked = before_submit()
                 if inspect.isawaitable(checked):
@@ -471,6 +517,10 @@ class OrderManager:
                     reject_reason=f'Pre-submit validation failed: {exc}',
                     extra={'beforeSubmitRejected': True, **extra_out})
         def final_gateway_check():
+            if intent.reduce_only:
+                if before_submit is not None:
+                    before_submit()
+                return
             reason = self.entry_block(portfolio, intent.technique_id)
             if reason:
                 raise ValueError(reason)
@@ -479,7 +529,7 @@ class OrderManager:
 
         try:
             await executor.submit(BrokerOrder(
-                preflight=final_gateway_check if self.paired and not intent.reduce_only else None,
+                preflight=final_gateway_check if (self.paired and not intent.reduce_only) or intent.source == "exit_plan" else None,
                 id=order.id, symbol=order.symbol, sec_type=order.sec_type,
                 side=OrderSide(order.side), qty=order.qty,
                 order_type=OrderType(order.order_type),
@@ -801,6 +851,18 @@ class OrderManager:
         return None
 
     async def _spawn_bracket_children(self, parent: Order) -> None:
+        if parent.sec_type == "STK" and parent.side == "BUY":
+            async with self.sell_lock(parent.portfolio_id, parent.symbol):
+                if await self.sell_available(parent.portfolio_id, parent.symbol) < parent.filled_qty:
+                    await self._journal.append(ev.ORDER_BRACKET_SKIPPED,
+                        {"reason": "Shares already committed to another exit"},
+                        aggregate_type="order", aggregate_id=parent.id, portfolio_id=parent.portfolio_id)
+                    return
+                await self._bracket_locked(parent)
+                return
+        await self._bracket_locked(parent)
+
+    async def _bracket_locked(self, parent: Order) -> None:
         spec = BracketSpec(**parent.bracket)
         fill = parent.avg_fill_price or parent.limit_price or 0.0
         if fill <= 0:

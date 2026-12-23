@@ -120,6 +120,11 @@ async def test_restore_releases_brackets_left_by_an_older_adoption(fresh_db, mon
         async def _noop(p, *, phase):
             return 0
         monkeypatch.setattr(mgr, "_release_bracket_children", _noop)
+        # This legacy fixture predates both automatic release and reservations.
+        # Reproduce just that old admission decision while constructing the record.
+        async def legacy_room(*args, **kwargs):
+            return qty
+        monkeypatch.setattr(eng.orders, "sell_available", legacy_room)
         pos = await mgr.adopt(_spec(eng, "BRKB", {**order, "avgFillPrice": filled.avg_fill_price}, qty=qty, stop=stop))
         monkeypatch.undo()
         ch = await _children(eng, order["id"])

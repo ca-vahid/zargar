@@ -761,14 +761,16 @@ class StandingOrderService:
                                       ("not enough cash for one share" if row.spend_all else
                                        "budget too small for one share") if not row.filled_qty else "complete")
         if row.side == "SELL":
-            # 2026-11-16: a reduce-only SELL is checked by nobody against the shares held (RiskGate runs the
-            # safety-only list); an XIU.TO sell with no position reached IBKR three times. On a US name the venue
-            # would have opened a SHORT. A sell never exceeds what the book holds.
+            # Bound the standing slice here, then recheck under OrderManager's
+            # shared lock. RiskGate independently rejects an oversized sale.
             held = self._held(row)
             if held < 1:
                 return await self._finish(row, "done" if row.filled_qty else "failed",
                                           "complete" if row.filled_qty else f"the book holds no {row.symbol} to sell")
-            qty = min(qty, held)
+            available = math.floor(await self.engine.orders.sell_available(row.portfolio_id, row.symbol))
+            if available < 1:
+                return await self._note_wait(row, "Waiting for other sales to finish")
+            qty = min(qty, held, available)
         await self._place(row, qty, limit, q)
 
     def _cash_qty(self, row: StandingOrder, limit: float) -> tuple[float | None, str]:
@@ -894,7 +896,8 @@ class StandingOrderService:
             else:
                 res = await self.engine.orders.place(self._intent(row, qty, limit))
         except Exception as exc:                                # noqa: BLE001 - a validation error, not a venue outcome
-            if (row.armed_by or "").startswith("scout:"):
+            from ..orders import SubmitUncertain
+            if isinstance(exc, SubmitUncertain) or (row.armed_by or "").startswith("scout:"):
                 await self._journal(row, "submission_unknown", {"reason": type(exc).__name__})
                 return  # retain placing, reconcile by standing ID
             await self._update(row.id, status="armed")
@@ -917,7 +920,7 @@ class StandingOrderService:
         async with self.engine.sf() as session:
             orders = (await session.execute(
                 select(Order).where(Order.portfolio_id == row.portfolio_id, Order.symbol == row.symbol)
-                .order_by(Order.created_at.desc()).limit(20))).scalars().all()
+                .order_by(Order.created_at.desc()))).scalars().all()
         mine = [o for o in orders if tag in (o.tags or []) and o.id not in (row.order_ids or [])]
         if mine:
             o = mine[0]
