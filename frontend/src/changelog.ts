@@ -4,7 +4,7 @@
 // commit log); every release bumps APP_VERSION here AND in package.json,
 // backend/zargar/__init__.py and backend/pyproject.toml.
 
-export const APP_VERSION = "0.9.86";
+export const APP_VERSION = "0.9.87";
 
 export type ChangeTag = "major" | "new" | "improved" | "fixed" | "security";
 
@@ -17,6 +17,9 @@ export interface Release {
 }
 
 export const CHANGELOG: Release[] = [
+  {version:"0.9.87",date:"2026-12-23",title:"Trades in US dollars settle correctly on Canadian accounts",items:[
+    {tag:"fixed",text:"A US stock sold or bought on a Canadian-dollar account (Webull, Wealthsimple) now moves its cash at the exchange rate. Before, US$7,934 was added as C$7,934: the account value dropped at the sale and today's move stayed wrong until the next day."},
+  ]},
   {version:"0.9.86",date:"2026-12-23",title:"Exit plans for held stocks",items:[
     {tag:"new",text:"Protect / Sell combines targets, a floor or trailing protection and an optional timed exit. Choose today or until stopped."},
     {tag:"fixed",text:"Stock sales now reserve shares across order sources, including orders awaiting broker confirmation."},
