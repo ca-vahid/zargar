@@ -213,7 +213,8 @@ export function StandingPage() {
                     <td><span className="so-actions">
                       {o.status === "armed" && o.side === "SELL" && <ProtectSell pid={o.portfolioId} symbol={o.symbol}
                         convert={(orders ?? []).filter(x=>x.portfolioId===o.portfolioId && x.symbol===o.symbol && x.side==="SELL" && x.status==="armed")
-                          .map(x=>({price:String(x.minPrice ?? ""),qty:String(x.qty ?? "")}))} />}
+                          .map(x=>({price:String(x.minPrice ?? ""),qty:String(x.qty ?? ""),
+                            at:x.trigger==="at" && !x.minPrice ? x.notBefore ?? undefined : undefined}))} />}
                       {!history && <button className="link-btn" disabled={!!busy} title="Dry-run the risk checks at today's quote (no order sent)"
                         onClick={() => act(`pf:${o.id}`, async () => {
                           const r = await api.post<Preflight>(`/api/standing/${o.id}/preflight`);

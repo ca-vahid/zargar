@@ -99,7 +99,7 @@
 .xp select {
   box-sizing: border-box;
   min-height: 36px;
-  min-width: 40px;
+  min-width: 44px;
   background: var(--surface-3);
   color: var(--text-1);
   border-radius: 9px;
@@ -137,7 +137,7 @@
 }
 .xp-row {
   display: grid;
-  grid-template-columns: 1fr auto 1.12fr 1fr 40px;
+  grid-template-columns: 1fr auto 1.12fr 1fr 44px;
   gap: 6px;
   align-items: center;
 }
@@ -254,7 +254,7 @@
     min-height: 44px;
   }
   .xp input[type="checkbox"] {
-    min-width: 40px;
+    min-width: 44px;
     transform: none;
   }
   .xp button {
@@ -287,12 +287,86 @@
     padding-inline: 6px;
   }
 }
-@media (max-height: 480px) {
+.xp .xp-warning {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-1);
+  border-left: 3px solid var(--warn);
+  padding-left: 8px;
+}
+.xp-review {
+  display: grid;
+  gap: 8px;
+  padding: 8px;
+  flex-shrink: 0;
+  max-height: 40dvh;
+  overflow: auto;
+}
+.xp .xp-fault,
+.xp-open.xp-fault {
+  background: #621f28;
+  border: 1px solid #ff949d;
+  color: white;
+  text-align: left;
+  min-height: 48px;
+  max-width: 100%;
+}
+.xp-open.xp-fault span {
+  color: #ffe7ea;
+  font-size: 13px;
+  margin-block: 3px;
+}
+.xp-open.xp-fault strong {
+  color: #ffbac3;
+}
+@media (max-height: 480px) and (orientation: landscape) {
   .xp[open] {
-    display: block;
-    overflow-y: auto;
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1.5fr) minmax(270px, 1fr);
   }
-  .xp-body {
-    overflow: visible;
+  .xp header {
+    grid-column: 1 / -1;
+    padding-block: 4px;
+  }
+  .xp header > div {
+    display: flex;
+    gap: 6px;
+    align-items: baseline;
+    flex-wrap: wrap;
+  }
+  .xp header small {
+    display: block;
+  }
+  .xp-body,
+  .xp footer {
+    overflow-y: auto;
+    min-height: 0;
+  }
+  .xp footer {
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+  }
+  .xp-actions {
+    grid-template-columns: 1fr 1fr;
+  }
+  .xp-actions input {
+    min-width: 44px;
+  }
+  .xp section {
+    padding-block: 6px;
+  }
+  .xp select {
+    font-size: 16px;
+  }
+}
+@media (max-width: 590px) and (max-height: 480px) {
+  .xp[open] {
+    display: flex;
+  }
+  .xp footer {
+    max-height: 40dvh;
+    overflow-y: auto;
   }
 }

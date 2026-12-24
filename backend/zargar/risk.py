@@ -284,6 +284,11 @@ class RiskGate:
 
         checks: list[RiskCheck] = []
 
+        venue = portfolio.get("venue") if isinstance(portfolio, dict) else getattr(portfolio, "venue", None)
+        if venue == "snaptrade" and side == OrderSide.BUY and not self._positions.valuation_ready(intent.portfolio_id):
+            return RiskVerdict(passed=False,checks=[RiskCheck(
+                "account_fx",False,"Waiting for confirmed account currency conversion.")])
+
         # 1. kill switch -----------------------------------------------------
         # An AUTO halt (the daily-loss breaker) protects real books from tilt;
         # the SHADOW books are the learning record and keep collecting evidence

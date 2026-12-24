@@ -282,6 +282,9 @@ async def test_redelivered_bar_and_slow_fill_never_double_exit(engine):
 # ------------------------------------------------------------------ watchdog + stale quotes
 async def test_failed_exit_watchdog_retries_then_alerts(engine):
     pm, fo = await make_manager(engine, fake_orders=True)
+    # This test advances a private clock and drives each pass itself. The
+    # wall-clock watch would race those passes and claim their in-flight slot.
+    pm.start = lambda: None
     pf = next(p for p in engine.positions.portfolios() if p["kind"] == "sim")["id"]
     d = await pm.adopt(spread_spec(pf, qty=1))
     p = pm.get(d["id"])
@@ -539,6 +542,7 @@ async def test_halt_does_not_trap_the_exit(engine):
     pm, _ = await make_manager(engine, fake_orders=False)
     pf = next(p for p in engine.positions.portfolios() if p["kind"] == "sim")["id"]
     sym = engine.config.sim_symbols[0] if getattr(engine.config, "sim_symbols", None) else "AAPL"
+    await engine.positions.apply_fill(pf, sym, "STK", "BUY", 10, 100, 0)
     d = await pm.adopt({
         "portfolioId": pf, "symbol": sym, "direction": "long", "techniqueId": "tip",
         "entry": 100.0, "risk": 1.0, "overnight": "day_only",

@@ -63,6 +63,9 @@ export interface BrokerageAccount {
   cashBalances?: { currency: string; cash: number }[]; // native per-currency cash
   equity: number;
   brokerTotal?: number | null; // broker's own FX-converted account total
+  positionsSyncedAt?: string | null;
+  cashPendingFx?: boolean;
+  closed?: boolean;
   brokerSyncedAt?: string | null; // vintage of brokerTotal (their overnight sync)
   mismatch?: { computedEquity: number; brokerTotal: number; pct: number } | null;
   syncedAt: string | null;

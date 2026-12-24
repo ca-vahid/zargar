@@ -898,7 +898,18 @@ class SnapTradeSync:
         self.last_sync_at: str | None = None
         self.providers: list[dict] = []
         self._sync_lock = asyncio.Lock()
-        self._disabled: set[str] = set()  # one event per continuous incident per connection
+        self._refresh = asyncio.Event()
+        self._disabled: set[str] = set()
+
+    def request_refresh(self) -> None:
+        """Wake the single sync loop. Many plans can share a recovery probe."""
+        self._refresh.set()
+
+    def _refresh_delay(self) -> float:
+        normal = max(60.0, float(self._settings.get("snaptrade.sync_minutes", 15)) * 60)
+        waiting_fx = any(a.get("cashPendingFx") for p in self.providers
+                         if not p.get("disabled") for a in p["accounts"])
+        return min(15.0, normal) if waiting_fx else normal
 
     def account_for(self, portfolio_id: str) -> str | None:
         return self._portfolio_to_account.get(portfolio_id)
@@ -912,12 +923,21 @@ class SnapTradeSync:
     # ---------------------------------------------------------------- loop
     async def run(self) -> None:
         while True:
+            self._refresh.clear()
+            started = time.monotonic()
             try:
                 await self.sync_once()
-            except Exception:  # pragma: no cover - defensive
+                delay = self._refresh_delay()
+            except Exception:
                 log.exception("snaptrade sync failed")
-            minutes = float(self._settings.get("snaptrade.sync_minutes", 15))
-            await asyncio.sleep(max(60.0, minutes * 60))
+                delay = 15.0
+            # A request arriving during a read needs a subsequent read, not
+            # a completion timestamp on the snapshot already in progress.
+            try:
+                await asyncio.wait_for(self._refresh.wait(), timeout=delay)
+            except TimeoutError:
+                continue
+            await asyncio.sleep(max(0.0, started + 5.0 - time.monotonic()))
 
     async def sync_once(self) -> dict:
         async with self._sync_lock:
@@ -994,7 +1014,7 @@ class SnapTradeSync:
                 "name": book["name"], "number": link.number or "", "currency": book["baseCurrency"],
                 "accountType": link.account_type or "", "cash": round(book["cash"], 2),
                 "equity": round(await self._positions.equity(pid), 2), "positions": positions,
-                "syncedAt": None, "stale": True,
+                "syncedAt": None, "positionsSyncedAt": None, "stale": True,
             })
 
     def payload(self) -> dict:
@@ -1026,6 +1046,7 @@ class SnapTradeSync:
         revision = self._positions.revision(portfolio_id)
         cash, cash_balances = await self._fetch_cash(account_id, currency, acct)
         cash_known = cash is not None
+        positions_requested = dt.datetime.now(dt.timezone.utc)
         positions = await self._fetch_positions(account_id)
         held = [p for p in self._positions.positions_list(portfolio_id) if abs(float(p.get("qty") or 0)) > 1e-9]
         if positions is None or (not cash_known and not cash_balances):
@@ -1069,7 +1090,7 @@ class SnapTradeSync:
 
         try:
             await self._positions.sync_portfolio_state(
-                portfolio_id, cash=cash, expected_revision=revision,
+                portfolio_id, cash=cash, expected_revision=revision, wallet_fx=not cash_known,
                 positions=[{"symbol": p["symbol"], "secType": p.get("secType", "STK"),
                             "qty": p["qty"], "avgCost": p["avgCost"],
                             "currency": p.get("currency"),
@@ -1083,10 +1104,10 @@ class SnapTradeSync:
         now = dt.datetime.now(dt.timezone.utc)
         if cash_known:
             async with self._sf() as session:
-                row = await session.get(BrokerageAccount, account_id)
+                row = await session.get(BrokerageAccount, account_id, with_for_update=True)
                 if row is not None:
                     row.last_synced_at = now
-                    row.meta = {"balance": acct.get("balance"), "rawName": acct.get("name")}
+                    row.meta = {**(row.meta or {}), "balance": acct.get("balance"), "rawName": acct.get("name")}
                     await session.commit()
 
         equity = await self._positions.equity(portfolio_id)
@@ -1099,7 +1120,8 @@ class SnapTradeSync:
         broker_synced_at = ((acct.get("sync_status") or {}).get("holdings") or {}
                             ).get("last_successful_sync")
         mismatch = None
-        if broker_total > 1.0 and equity > 1.0:
+        fx_ready = self._positions.valuation_ready(portfolio_id)
+        if fx_ready and broker_total > 1.0 and equity > 1.0:
             pct = (equity - broker_total) / broker_total * 100
             if abs(pct) > 5.0:
                 mismatch = {"computedEquity": round(equity, 2),
@@ -1126,9 +1148,12 @@ class SnapTradeSync:
             "equity": round(equity, 2),
             "brokerTotal": round(broker_total, 2) if broker_total else None,
             "brokerSyncedAt": broker_synced_at,
+            "closed": str(acct.get("status", "")).lower() == "closed" or acct.get("is_closed") is True,
             "mismatch": mismatch,
             "syncedAt": now.isoformat() if cash_known else None,
-            "stale": not cash_known,
+            "positionsSyncedAt": positions_requested.isoformat(),
+            "cashPendingFx": not fx_ready,
+            "stale": not fx_ready,
             "positions": positions,
         }
         target = conn_by_id.get(conn_id)

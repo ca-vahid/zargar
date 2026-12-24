@@ -110,13 +110,13 @@ export function NowView() {
         onClick={() => setStopAll("stop")} aria-label="Fleet actions">
         <span className="now-strip-ws">{live ? "LIVE" : "PRACTICE"}</span>
         <span className="now-strip-txt">
-          {c.armed + c.paused} armed · {c.inTrade} in trade{c.attention ? ` · ${c.attention} need attention` : ""}
+          {c.armed + c.paused} entries armed · {c.inTrade} in trade{c.attention ? ` · ${c.attention} need attention` : ""}
           {c.paused ? ` · ${c.paused} paused` : ""}
         </span>
         <span className={`now-strip-halt ${sum.haltEngaged ? "on" : ""}`}>
           {sum.haltEngaged ? "KILL SWITCH ON"
             : Object.keys((sum as any).bookHalts ?? {}).length ? `BOOK HALTED · ${Object.values((sum as any).bookHalts as Record<string, string>)[0]}`
-            : `${WINDOW_LABEL[sum.window] ?? sum.window}${sum.window === "midday" ? (sum.windowOpenNow ? " · Team2 can fire" : " · watch only") : ""}`}
+            : `${WINDOW_LABEL[sum.window] ?? sum.window}${sum.window === "midday" ? (sum.windowOpenNow ? " · entries open" : " · watch only") : ""}`}
         </span>
         <span className="now-strip-age">{ago(sum.asOf)}</span>
       </button>
@@ -191,7 +191,7 @@ export function NowView() {
               <span className="now-tag">next session</span>
               <span className="now-next-txt">{sum.watching.length} plan{sum.watching.length === 1 ? "" : "s"} · {sum.watching.length - puts} calls · {puts} puts · closest first below</span>
             </div>
-            <div className="now-next-note">Each plan fires in its own technique's windows (EM: 9:30–10:30 and 2:45–4:00 ET; tips: any RTH window; Team2: 9:45–15:30, flat by 15:45). A multi-day tip that doesn't fill rolls to the next session.</div>
+            <div className="now-next-note">Each strategy follows its own trading hours. An unfilled multi-day tip can roll to the next session.</div>
           </div>
         );
       })()}
@@ -306,8 +306,8 @@ export function NowView() {
 
       {nothing && (
         <div className="now-empty">
-          Nothing armed in the {live ? "LIVE" : "practice"} workspace. EM plans are armed from Techniques → EM Options (desktop is best for that);
-          Team2 arms its own plans nightly at 17:00 ET. They show up here with what they're waiting for.
+          No strategy entries are waiting in the {live ? "live" : "practice"} workspace.
+          Check each holding’s Protect / Sell status for exit coverage.
         </div>
       )}
 

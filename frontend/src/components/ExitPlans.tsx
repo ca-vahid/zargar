@@ -53,7 +53,7 @@ type Preview = Pick<Plan, "effectiveTime" | "targets" | "protection"> & {
   profitAtFloor: number | null;
   profitAtTargets: number;
 };
-type Picked = { pid: string; symbol: string; convert?: Row[] };
+type Picked = { pid: string; symbol: string; convert?: (Row & { at?: string })[] };
 const useExits = create<{ plans: Plan[]; picked?: Picked }>(() => ({ plans: [] }));
 const final = (p: Plan) => ["stopped", "finished"].includes(p.status) && !p.working;
 function receive(plan: Plan) {
@@ -123,6 +123,40 @@ function clocks(at: string | null) {
   const local = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   return at + " ET · " + local + " local";
 }
+function needsReview(p: Plan) {
+  return (
+    !final(p) &&
+    (p.status === "needs_attention" ||
+      p.status === "paused" ||
+      (p.coverage === "Not protected" &&
+        (p.protection.kind !== "none" || (!!p.message && !p.message.startsWith("Waiting:")))))
+  );
+}
+export function useExitReview() {
+  const filter = useRealBookFilter();
+  const books = useStore((s) => s.portfolios);
+  const plans = useExits((s) => s.plans);
+  return plans.filter(
+    (p) => needsReview(p) && filter(books.find((b) => b.id === p.portfolioId && !b.archived)?.kind),
+  );
+}
+export function ExitReview() {
+  const review = useExitReview();
+  const books = useStore((s) => s.portfolios);
+  if (!review.length) return null;
+  return (
+    <div className="xp-review">
+      {review.map((p) => (
+        <ProtectSell
+          key={p.id}
+          pid={p.portfolioId}
+          symbol={p.symbol}
+          label={p.symbol + " · " + books.find((b) => b.id === p.portfolioId)?.name}
+        />
+      ))}
+    </div>
+  );
+}
 function line(p: Plan) {
   const above = p.targets
     .filter((t) => t.status === "pending")
@@ -151,15 +185,25 @@ export function ProtectSell({ pid, symbol, convert, label }: Picked & { label?: 
   return (
     <button
       type="button"
-      className="xp-open"
+      className={plan && needsReview(plan) ? "xp-open xp-fault" : "xp-open"}
       onClick={(e) => {
         e.stopPropagation();
         useExits.setState({ picked: { pid, symbol, convert } });
       }}
     >
       {label && <b>{label} · </b>}
-      {convert ? "Convert to plan" : "Protect / Sell"}
-      {plan && <span>{line(plan)}</span>}
+      {plan && needsReview(plan) ? (
+        <>
+          <strong>Not protected</strong>
+          <span>{plan.message || "Check the connection and current prices."}</span>
+          <b>Review plan →</b>
+        </>
+      ) : (
+        <>
+          {convert ? "Convert to plan" : "Protect / Sell"}
+          {plan && <span>{line(plan)}</span>}
+        </>
+      )}
     </button>
   );
 }
@@ -170,7 +214,7 @@ export function HoldingExits({ symbol, board = false }: { symbol?: string; board
   const plans = useExits((s) => s.plans);
   const entries = new Map<string, Picked>();
   for (const p of [
-    ...plans.filter((p) => !final(p)),
+    ...plans.filter((p) => !final(p)).sort((a, b) => Number(needsReview(b)) - Number(needsReview(a))),
     ...Object.values(positions).filter((p) => p.secType === "STK" && p.qty >= 1),
   ]) {
     if (
@@ -339,7 +383,17 @@ function Editor({ picked, current }: { picked: Picked; current?: Plan }) {
   const pref = "exit-defaults:" + pid + ":" + symbol;
   const [d, set] = useState<Draft>(() => {
     if (current) return defaults(current);
-    if (convert) return { ...defaults(), kind: "none", rows: convert };
+    if (convert) {
+      const timed = convert.find((r) => r.at);
+      return {
+        ...defaults(),
+        kind: "none",
+        rows: convert.filter((r) => !r.at).map(({ qty, price }) => ({ qty, price })),
+        timed: !!timed,
+        offset: !timed,
+        at: timed?.at || "15:56",
+      };
+    }
     try {
       return { ...defaults(), ...JSON.parse(localStorage.getItem(pref) || "{}"), timed: false };
     } catch {
@@ -365,8 +419,8 @@ function Editor({ picked, current }: { picked: Picked; current?: Plan }) {
     spec.protection = { kind: "none" };
   const body = { portfolioId: pid, symbol, qty, ...spec };
   const payload = JSON.stringify(body);
-  const liveBid = quote?.bid;
   const v = result?.key === payload ? result.v : undefined;
+  const liveBid = v && !v.bid ? undefined : quote?.bid;
   const bid = liveBid || v?.bid || pos?.last || 0;
   const reset = (p: Plan) => {
     setBase(p);
@@ -544,7 +598,7 @@ function Editor({ picked, current }: { picked: Picked; current?: Plan }) {
       </header>
       <div className="xp-body">
         {plan && (
-          <div className="xp-info">
+          <div className={needsReview(plan) ? "xp-info xp-fault" : "xp-info"}>
             <b>
               {plan.status.replace("_", " ")} · {plan.coverage} · {plan.sold} sold
             </b>
@@ -575,7 +629,7 @@ function Editor({ picked, current }: { picked: Picked; current?: Plan }) {
             </div>
             <LevelChart
               symbol={symbol}
-              bid={bid}
+              bid={v && !v.bid ? 0 : bid}
               high={Math.max(bid, plan?.highWater || 0)}
               d={d}
               change={change}
@@ -758,12 +812,21 @@ function Editor({ picked, current }: { picked: Picked; current?: Plan }) {
               {!!v?.standing.length && (
                 <div>Starting this plan cancels the standing sales on this holding.</div>
               )}
-              {v?.issue && <div>{v.issue}</div>}
             </div>
           </>
         )}
       </div>
       <footer>
+        {!closed && v && (v.issue || !v.bid) && (
+          <div className="xp-warning" role="alert">
+            {v.issue || "No fresh bid and ask. This plan cannot sell until live prices arrive."}
+          </div>
+        )}
+        {!closed && (!plan || dirty) && spec.protection.kind === "none" && (
+          <div className="xp-warning" role="alert">
+            No floor. A price drop will not trigger a protective sale.
+          </div>
+        )}
         {conflict && <button onClick={() => plan && reset(plan)}>Plan changed · Load latest</button>}
         {(error || (!closed && (!plan || dirty) && result?.key === payload && result.err)) && (
           <div role="alert">{error || result?.err}</div>
@@ -774,7 +837,9 @@ function Editor({ picked, current }: { picked: Picked; current?: Plan }) {
               {v && cost > 0 && (
                 <>
                   {!!v.targets.length && <span>Targets {gain(v.profitAtTargets)}</span>}
-                  {v.profitAtFloor != null && <span>Floor ≈ {gain(v.profitAtFloor)}</span>}
+                  {spec.protection.kind !== "none" && v.profitAtFloor != null && (
+                    <span>Floor ≈ {gain(v.profitAtFloor)}</span>
+                  )}
                 </>
               )}
             </div>
@@ -783,7 +848,16 @@ function Editor({ picked, current }: { picked: Picked; current?: Plan }) {
               disabled={!v || busy || conflict}
               onClick={() => send(plan ? "edit" : "start")}
             >
-              {[owner, replace, immediate || (plan ? "Save changes" : "Start plan")]
+              {[
+                owner,
+                replace,
+                immediate ||
+                  (plan
+                    ? "Save changes"
+                    : spec.protection.kind === "none"
+                      ? "Start without a floor"
+                      : "Start plan"),
+              ]
                 .filter(Boolean)
                 .join(" · ")}
             </button>

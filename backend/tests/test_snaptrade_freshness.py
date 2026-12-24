@@ -3,6 +3,7 @@ import pytest
 from sqlalchemy import select
 
 from zargar.db import make_engine, make_session_factory
+from zargar.domain import Quote
 from zargar.models import BrokerageAccount, Event
 
 from .conftest import TEST_DB_URL
@@ -26,6 +27,26 @@ async def books(fresh_db):
     finally:
         await client.aclose()
         await db.dispose()
+
+
+async def test_missing_rate_defers_us_fill_until_wallet_sync(books):
+    _, stub, sync, pk, a, _ = books
+    await pk.apply_fill(a,"USX","STK","BUY",2,25,0)
+    assert pk.portfolio(a)["cash"] == 500
+    assert not pk.valuation_ready(a)
+    assert await pk.daily_loss_pct(a) is None
+    # A known wallet and FX conversion settle the pending cost once.
+    stub.balances["a"][0]["cash"]=437.50
+    stub.positions["a"].append({
+        "symbol":{"symbol":{"symbol":"USX","exchange":{"code":"NASDAQ"},"currency":{"code":"USD"}}},
+        "units":2,"average_purchase_price":25,"price":25})
+    pk._quotes.on_quote(Quote("USDCAD=X",bid=1.25,ask=1.25,last=1.25))
+    await sync.sync_once()
+    assert pk.valuation_ready(a)
+    assert pk.portfolio(a)["cash"] == 437.50
+    assert pk.position_qty(a,"USX")==2
+    await sync.sync_once()
+    assert pk.portfolio(a)["cash"] == 437.50
 
 
 async def test_disabled_connection_retains_local_holdings_and_logs_only_transitions(books):
@@ -82,6 +103,7 @@ async def test_disabled_authorization_without_account_response_survives_restart(
 async def test_newer_fill_skips_only_its_stale_account_and_next_account_refreshes(books, monkeypatch):
     _, stub, sync, pk, a, b = books
     stub.balances["b"][0]["cash"] = 715
+    pk._quotes.on_quote(Quote("USDCAD=X", bid=1.25, ask=1.25, last=1.25))
     original = sync._fetch_positions
 
     async def read(aid):
@@ -92,7 +114,7 @@ async def test_newer_fill_skips_only_its_stale_account_and_next_account_refreshe
 
     monkeypatch.setattr(sync, "_fetch_positions", read)
     data = await sync.sync_once()
-    assert pk.position_qty(a, "TST") == 2 and pk.portfolio(a)["cash"] == 450
+    assert pk.position_qty(a, "TST") == 2 and pk.portfolio(a)["cash"] == 437.50
     assert pk.portfolio(b)["cash"] == 715
     assert data["providers"][0]["accounts"][0]["syncedAt"] is None
 

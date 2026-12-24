@@ -54,6 +54,7 @@ class ExitPlans(ExitRunner):
         self.running = {}
         self.watch = {}
         self.notifications = set()
+        self.next_sync = {}
 
     def setting(self, name, default):
         return self.engine.settings.get("execution.exit_plans." + name, default)
@@ -92,9 +93,12 @@ class ExitPlans(ExitRunner):
                 for account in provider.get("accounts", []):
                     if account.get("portfolioId") != pid:
                         continue
-                    if provider.get("disabled") or provider.get("type") != "trade" or account.get("stale"):
+                    if provider.get("disabled") or provider.get("type") != "trade" or account.get("closed"):
                         return "Your broker needs a fresh trading connection."
-                    stamp = account.get("syncedAt")
+                    # Only a validated share snapshot may bypass missing wallet FX.
+                    stamp = account.get("positionsSyncedAt")
+                    if not stamp and not account.get("stale"):
+                        stamp = account.get("syncedAt")
                     if (
                         stamp
                         and dt.datetime.fromisoformat(stamp).timestamp() > since
@@ -217,7 +221,8 @@ class ExitPlans(ExitRunner):
             "existing": other,
             "backupAvailable": False,
             "afterHoursAvailable": False,
-            "issue": reason,
+            "issue": reason
+            or (None if bid else "No fresh bid and ask. This plan cannot sell until live prices arrive."),
         }
 
     def view(self, p, ts):
@@ -344,7 +349,12 @@ class ExitPlans(ExitRunner):
                     f"{p.symbol} exit plan",
                     message,
                     key=f"exit:{event.id}",
-                    level="warning" if p.status == "needs_attention" or stage == "offline" else "info",
+                    level="warning"
+                    if p.status == "needs_attention"
+                    or stage in ("offline", "quote_wait", "missed_time", "retry", "refused")
+                    else "info",
+                    action=p.status == "needs_attention"
+                    or stage in ("offline", "quote_wait", "missed_time", "refused"),
                     portfolio_id=p.portfolio_id,
                 )
             )
@@ -360,6 +370,21 @@ class ExitPlans(ExitRunner):
             raise Conflict("This request already used a different plan.")
         return await self.get(req.plan_id)
 
+    @staticmethod
+    async def _check_buy_exits(s, pid, symbol):
+        if await s.scalar(
+            select(StandingOrder.id).where(
+                StandingOrder.portfolio_id == pid,
+                StandingOrder.symbol == symbol,
+                StandingOrder.side == "BUY",
+                StandingOrder.status.in_(("armed", "working", "placing")),
+                (StandingOrder.stop_loss_pct > 0) | (StandingOrder.take_profit_pct > 0),
+            )
+        ):
+            raise Conflict(
+                "A standing buy already has exits on this stock. Resolve it before starting a plan."
+            )
+
     async def create(self, body, key):
         request, digest = _request(key, "create", body)
         async with self.standing._arm_lock, self.engine.sf() as s:
@@ -368,6 +393,7 @@ class ExitPlans(ExitRunner):
                 return existing
             spec = await self.preview(body)
             pid, sym = spec["portfolioId"], spec["symbol"]
+            await self._check_buy_exits(s, pid, sym)
             if spec["existing"]:
                 raise Conflict("This holding already has a plan.")
             if (
@@ -561,6 +587,7 @@ class ExitPlans(ExitRunner):
                     raise ValueError("Today’s session has ended. Choose until stopped.")
                 st["expires"] = str(now.date()) if p.ends == "today" else None
                 if "targets" in body:
+                    st.pop("targetRefusals", None)
                     self.reset_targets(s, p, ts, targets)
                     if st.get("work", {}).get("cause") == "target":
                         st["cancel"] = True
@@ -584,6 +611,7 @@ class ExitPlans(ExitRunner):
                 ):
                     raise Conflict("A newer plan is active.")
                 if not p.active_key:
+                    await self._check_buy_exits(s, p.portfolio_id, p.symbol)
                     other = await s.scalar(
                         select(StandingOrder.id).where(
                             StandingOrder.portfolio_id == p.portfolio_id,
@@ -627,6 +655,10 @@ class ExitPlans(ExitRunner):
                     st["cancel"] = True
                 st["note"] = "Cancelling the remaining order." if st.get("work") else "Plan " + p.status + "."
             elif action in ("resume", "sell-now"):
+                if action == "resume":
+                    st.pop("targetRefusals", None)
+                    st.pop("rejections", None)
+                    st.pop("retryAfter", None)
                 if action == "resume" and (
                     not self.held(p.portfolio_id, p.symbol) or await self.owners(s, p.portfolio_id, p.symbol)
                 ):

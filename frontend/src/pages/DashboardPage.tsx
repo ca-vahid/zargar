@@ -799,14 +799,14 @@ function EquityHero() {
   const stale = staleBrokerages(brokerages);
 
   // accounts, as compact rows under the headline — one place, not two cards
-  const accounts: { id: string; name: string; ccy: string; value: number; sub?: string }[] = live
+  const accounts: { id: string; name: string; ccy: string; value: number; sub?: string; pending?: boolean }[] = live
     ? (brokerages?.providers ?? []).flatMap((p) => (p.accounts ?? []).map((a) => ({
-        id: a.portfolioId, name: a.name, ccy: a.currency, value: a.equity, sub: p.broker + (p.disabled || a.stale || !a.syncedAt ? " · saved" : "") })))
+        id: a.portfolioId, name: a.name, ccy: a.currency, value: a.equity, pending:a.cashPendingFx, sub: p.broker + (p.disabled || a.stale || !a.syncedAt ? " · saved" : "") })))
     : sims.map((p) => ({ id: p.id, name: p.name, ccy: p.baseCurrency ?? "USD",
         value: simLive[p.id] ?? p.equity ?? p.cash }));
   // an account holding nothing is a chip that says nothing — fold them into one
-  const funded = accounts.filter((a) => a.value !== 0);
-  const empty = accounts.filter((a) => a.value === 0);
+  const funded = accounts.filter((a) => a.pending || a.value !== 0);
+  const empty = accounts.filter((a) => !a.pending && a.value === 0);
 
   // the shape of the day, in the headline — the board's one real visual
   // the headline totals every book, so its move and its shape must too — it
@@ -833,6 +833,7 @@ function EquityHero() {
   const { pts } = useEquityWindow(heroPids, 24, 60, heroWeights);
   const move = dayMove(heroBooks, heroLive, heroCcy, rate);
   const upMove = (move?.abs ?? 0) >= 0;
+  const pendingFx = live && accounts.some(a => a.pending && (!selected || selected.id === a.id));
   const heroTotal = heroBooks.reduce(
     (t, b) => t + (heroLive[b.id] ?? b.equity ?? b.cash) * (heroWeights[b.id] ?? 1), 0);
   return (
@@ -845,13 +846,13 @@ function EquityHero() {
             {selected && <> · <button className="link-btn dash-hero-all" onClick={() => setDashBook("all")}>all books</button></>}
           </div>
           <div className="dash-hero-num">
-            {selected
+            {pendingFx ? "Awaiting FX" : selected
               ? fmtCcy(heroTotal, heroCcy)
               : live
                 ? (liveTotals.length ? liveTotals.map((t) => fmtCcy(t.total, t.currency)).join("  ·  ") : "—")
                 : fmtCcy(practiceTotal, practiceCcy)}
           </div>
-          {move && (
+          {!pendingFx && move && (
             <div className={`dash-hero-move ${upMove ? "pos" : "neg"}`}>
               {upMove ? "▲" : "▼"} {fmtCcy(Math.abs(move.abs), heroCcy)}
               <span className="dash-hero-pct">{upMove ? "+" : "−"}{Math.abs(move.pct).toFixed(2)}%</span>
@@ -865,13 +866,13 @@ function EquityHero() {
           {!live && portfolios.filter(p => p.kind === "paper" && !p.archived).map(p => (
             <div className="dash-hero-sub" key={p.id}>Broker paper · {fmtCcy(p.equity ?? p.cash, p.baseCurrency ?? "USD")}</div>
           ))}
-          {live && blended !== null && (
+          {live && !pendingFx && blended !== null && (
             <div className="dash-hero-sub" title={`Blended at live USD/CAD ${usdCad?.toFixed(4)}`}>
               ≈ {fmtCcy(blended, "CAD")} combined at today's FX
             </div>
           )}
         </div>
-        {pts.length > 1 && <Spark pts={pts} up={upMove} />}
+        {!pendingFx && pts.length > 1 && <Spark pts={pts} up={upMove} />}
         <div className="dash-hero-side">
           {halt.engaged && <span className="status-pill bad">HALTED — nothing can trade</span>}
           {broker?.paperGateway?.configured && !broker.paperGateway.connected &&
@@ -907,7 +908,7 @@ function EquityHero() {
               onClick={() => setDashBook(a.id === dashBook ? "all" : a.id)}
               title={a.id === dashBook ? "Showing this book — click for all books" : "Show this book on the board"}>
               <span className="dash-acct-name">{a.name}{a.sub ? <span className="muted"> · {a.sub}</span> : null}</span>
-              <span className="dash-acct-val">{fmtCcy(a.value, a.ccy)}</span>
+              <span className="dash-acct-val">{a.pending ? "Awaiting FX" : fmtCcy(a.value, a.ccy)}</span>
             </button>
           ))}
           {empty.length > 0 && (

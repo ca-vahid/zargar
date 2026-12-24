@@ -65,14 +65,15 @@ async def test_equity_converts_usd_positions_in_cad_account(sf):
     quotes.on_quote(Quote(symbol="SPCX", bid=131.9, ask=132.1, last=132.0))
     quotes.on_quote(Quote(symbol="AAPL.TO", bid=44.5, ask=44.7, last=44.61))
 
-    # without an FX rate: USD counted 1:1 (conservative fallback)
+    # No trusted valuation until FX arrives. No parity estimate or daily anchor.
     eq_no_fx = await keeper.equity("cad1")
-    assert eq_no_fx == pytest.approx(67.31 + 60 * 132.0 + 89 * 44.61, rel=1e-6)
+    assert not keeper.valuation_ready("cad1")
+    assert eq_no_fx == pytest.approx(67.31)
 
     quotes.on_quote(Quote(symbol="USDCAD=X", bid=1.369, ask=1.371, last=1.37))
     eq_fx = await keeper.equity("cad1")
     assert eq_fx == pytest.approx(67.31 + 60 * 132.0 * 1.37 + 89 * 44.61, rel=1e-6)
-    assert eq_fx - eq_no_fx == pytest.approx(60 * 132.0 * 0.37, rel=1e-6)
+    assert keeper.valuation_ready("cad1")
 
     # gross exposure converts too
     gross = await keeper.gross_exposure("cad1")

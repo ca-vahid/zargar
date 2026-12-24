@@ -7,7 +7,10 @@ export function hasSavedBalances(provider: BrokerageProvider) {
 }
 
 export function staleBrokerages(brokerages?: Brokerages | null): string[] {
-  return (brokerages?.providers ?? []).filter(hasSavedBalances).map(p => p.broker);
+  return (brokerages?.providers ?? []).flatMap(p => p.disabled ? [] :
+    p.accounts.filter(a=>!a.closed && (a.stale || !a.syncedAt) &&
+      (a.cashPendingFx || a.positions.length>0 || Math.abs(a.cash)>0.005 || Math.abs(a.equity)>0.005 ||
+       Math.abs(a.brokerTotal ?? 0)>0.005)).map(a=>p.broker+" · "+a.name));
 }
 
 /** Native per-currency cash line: "US$914.17 + C$67.31" (or the plain total). */
@@ -22,6 +25,7 @@ export function providerTotal(
   accounts: BrokerageAccount[],
   usdCad: number | undefined,
 ): string {
+  if (accounts.some(a=>a.cashPendingFx)) return "Awaiting FX";
   const by: Record<string, number> = {};
   for (const a of accounts) by[a.currency] = (by[a.currency] ?? 0) + a.equity;
   const entries = Object.entries(by).filter(([, v]) => Math.abs(v) > 0.005);

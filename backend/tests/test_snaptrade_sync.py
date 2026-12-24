@@ -184,6 +184,9 @@ async def test_a_usd_wallet_is_never_added_one_to_one_without_a_rate(sf):
     assert await positions.day_start_equity(pid) == pytest.approx(anchor)     # "today" did not move
     acct = result["providers"][0]["accounts"][0]
     assert acct["cashBalances"] == [{"currency": "USD", "cash": 11_737.88}, {"currency": "CAD", "cash": 7_942.23}]
+    assert acct["positionsSyncedAt"] and acct["cashPendingFx"]
+    assert sync._refresh_delay() == 15 and not positions.valuation_ready(pid)
+    assert await positions.daily_loss_pct(pid) is None
     async with sf() as s:
         skipped = (await s.execute(select(func.count()).select_from(Event)
                                    .where(Event.type == "SnapTradeCashSkipped"))).scalar_one()
@@ -193,6 +196,7 @@ async def test_a_usd_wallet_is_never_added_one_to_one_without_a_rate(sf):
     positions._quotes.on_quote(Quote(symbol="USDCAD=X", bid=1.4315, ask=1.4315, last=1.4315))
     await sync.sync_once()
     assert positions.portfolio(pid)["cash"] == pytest.approx(11_737.88 * 1.4315 + 7_942.23)
+    assert sync._refresh_delay() == 900 and positions.valuation_ready(pid)
 
 
 async def test_a_zero_foreign_wallet_needs_no_rate(sf):

@@ -14,6 +14,7 @@ class AppConfig(BaseSettings):
     # --- database -------------------------------------------------------
     database_url: str = "postgresql+asyncpg://zargar:zargar@127.0.0.1:5432/zargar"
     db_echo: bool = False
+    exit_heartbeat_url: str = Field(default="", repr=False, exclude=True)
 
     # --- api server ------------------------------------------------------
     host: str = "127.0.0.1"

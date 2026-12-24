@@ -551,7 +551,7 @@ function BrokerageSection({
   const fmtD = useFmtDisplay();
   const stale = hasSavedBalances(provider);
   const conv = provider.accounts.map((a) => toD(a.equity, a.currency));
-  const total = conv.every((v) => v != null)
+  const total = provider.accounts.some(a=>a.cashPendingFx) ? "Awaiting FX" : conv.every((v) => v != null)
     ? fmtCcy(conv.reduce((x, v) => x + (v as number), 0), disp)
     : provider.accounts.map((a) => fmtCcy(a.equity, a.currency)).join(" · ");
   const warnPill = provider.disabled
@@ -581,7 +581,7 @@ function BrokerageSection({
           <div key={a.id} className="mb">
             <div className="acct-head" style={{ display: "flex", alignItems: "baseline", gap: 8, marginBottom: 4 }}>
               <strong>{a.name}</strong>
-              {(provider.disabled || a.stale || !a.syncedAt) && <span className="status-pill wait">Saved data</span>}
+              {(provider.disabled || a.stale || !a.syncedAt) && <span className="status-pill wait">{a.cashPendingFx?"Cash awaiting FX":"Saved data"}</span>}
               {a.number && <span className="metric-sub">#{a.number}</span>}
               <span className="ccy-chip">{a.currency}</span>
               {a.mismatch && (
@@ -592,13 +592,17 @@ function BrokerageSection({
               )}
               <span style={{ marginLeft: "auto", fontFamily: "var(--mono)", textAlign: "right" }}>
                 <b title={a.currency !== disp ? `${fmtCcy(a.equity, a.currency)} in the account's own currency` : undefined}>
-                  {fmtD(a.equity, a.currency)}</b>
-                {a.equity > 0.005 && (
+                  {a.cashPendingFx ? "Awaiting FX" : fmtD(a.equity, a.currency)}</b>
+                {!a.cashPendingFx && a.equity > 0.005 && (
                   <span className="metric-sub">
                     {" "}· invested {fmtD(a.equity - a.cash, a.currency)} · cash held {cashText(a)}
                   </span>
                 )}
               </span>
+            </div>
+            <div className="metric-sub">
+              Holdings checked {a.positionsSyncedAt || a.syncedAt ? fmtDateTime((a.positionsSyncedAt || a.syncedAt)!) : "unavailable"}
+              {" · "}Broker refreshed {a.brokerSyncedAt ? fmtDateTime(a.brokerSyncedAt) : "unknown"}
             </div>
             {a.mismatch && (
               <div className="metric-sub mismatch-note">

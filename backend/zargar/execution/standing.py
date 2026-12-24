@@ -475,6 +475,15 @@ class StandingOrderService:
         async with self._arm_lock:
             return await self._arm(oid, confirm, armed_by=armed_by)
 
+    @staticmethod
+    async def _check_exit_owner(session, row):
+        if row.side != "SELL" and not (row.stop_loss_pct or row.take_profit_pct):
+            return
+        from ..models import ExitPlan
+        if await session.scalar(select(ExitPlan.id).where(
+                ExitPlan.active_key == row.portfolio_id + ":" + row.symbol)):
+            raise ValueError("This stock has an exit plan. Resolve its exits before arming this order.")
+
     async def _arm(self, oid, confirm, *, armed_by=None):
         """Internal callers identify repairs or a separately authorized one-shot Scout grant."""
         armed_by = armed_by or "user"
@@ -482,11 +491,7 @@ class StandingOrderService:
             row = await session.get(StandingOrder, oid)
             if row is None:
                 raise ValueError("no such standing order")
-            if row.side == "SELL":
-                from ..models import ExitPlan
-                if await session.scalar(select(ExitPlan.id).where(
-                        ExitPlan.active_key == row.portfolio_id + ":" + row.symbol)):
-                    raise ValueError("This stock has an exit plan. Edit its targets there.")
+            await self._check_exit_owner(session, row)
             if row.status != "draft":
                 raise ValueError(f"only a draft can be armed (this one is {row.status})")
             if armed_by.startswith("scout:"):
@@ -589,6 +594,9 @@ class StandingOrderService:
         drafts = [r for r in rows if r.status == "draft"]
         if not drafts:
             raise ValueError("no drafts left in this plan")
+        async with self.engine.sf() as session:
+            for r in drafts:
+                await self._check_exit_owner(session, r)
         for r in drafts:
             if self._kind(r.portfolio_id) in ("live", "paper") and not bool(self.s("allow_live", False)):
                 raise ValueError("real-money standing orders are off: turn on Settings -> "

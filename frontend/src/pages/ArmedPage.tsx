@@ -1,4 +1,4 @@
-import { HoldingExits } from "../components/ExitPlans";
+import { ExitReview, HoldingExits, useExitReview } from "../components/ExitPlans";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { fmtDateTime } from "../lib/format";
@@ -53,6 +53,7 @@ export function ArmedPage() {
   const setPageTab = useStore(s=>s.setPageTab);
   const sub: SubTab = pageTab === 'attention' || pageTab === 'history' ? pageTab : 'live';
   const setSub = (tab: SubTab) => setPageTab(tab);
+  const exitReview = useExitReview();
   const attention = useMemo(()=>allArmed.filter(a=>a.needsAttention),[allArmed]);
   const [refreshError,setRefreshError] = useState('');
   const [refreshing,setRefreshing] = useState(true);
@@ -116,12 +117,12 @@ export function ArmedPage() {
           <div className="tabs armed-subtabs" role="tablist">
             <button role="tab" aria-selected={sub === "live"} className={sub === "live" ? "active" : ""}
               onClick={() => setSub("live")}>Live{armed.length ? <span className="tab-count">{armed.length}</span> : null}</button>
-            <button role="tab" aria-selected={sub === "attention"} className={sub === "attention" ? "active" : ""} onClick={() => setSub("attention")}>Needs review <span className="tab-count">{attention.length}</span></button>
+            <button role="tab" aria-selected={sub === "attention"} className={sub === "attention" ? "active" : ""} onClick={() => setSub("attention")}>Needs review <span className="tab-count">{attention.length + exitReview.length}</span></button>
             <button role="tab" aria-selected={sub === "history"} className={sub === "history" ? "active" : ""}
               onClick={() => setSub("history")}>History</button>
           </div>
         </div>
-        {sub === "attention" && <AttentionReview plans={attention} refresh={refresh} error={refreshError} loading={refreshing}/>}
+        {sub === "attention" && <><ExitReview />{(!exitReview.length || attention.length>0) && <AttentionReview plans={attention} refresh={refresh} error={refreshError} loading={refreshing}/>}</>}
         {sub === "live" && <><HoldingExits /><NowView /></>}
         {sub === "history" && <PhoneHistory history={history} pmap={pmap} />}
         {sub === "history" && <MissedByBugPanel />}
@@ -135,7 +136,7 @@ export function ArmedPage() {
         <div className="tabs armed-subtabs" role="tablist">
           <button role="tab" aria-selected={sub === "live"} className={sub === "live" ? "active" : ""}
             onClick={() => setSub("live")}>Live{armed.length ? <span className="tab-count">{armed.length}</span> : null}</button>
-          <button role="tab" aria-selected={sub === "attention"} className={sub === "attention" ? "active" : ""} onClick={() => setSub("attention")}>Needs review <span className="tab-count">{attention.length}</span></button>
+          <button role="tab" aria-selected={sub === "attention"} className={sub === "attention" ? "active" : ""} onClick={() => setSub("attention")}>Needs review <span className="tab-count">{attention.length + exitReview.length}</span></button>
             <button role="tab" aria-selected={sub === "history"} className={sub === "history" ? "active" : ""}
             onClick={() => setSub("history")}>History</button>
         </div>
@@ -210,7 +211,7 @@ export function ArmedPage() {
         </>
       )}
 
-      {sub === "attention" && <AttentionReview plans={attention} refresh={refresh} error={refreshError} loading={refreshing}/>}
+      {sub === "attention" && <><ExitReview />{(!exitReview.length || attention.length>0) && <AttentionReview plans={attention} refresh={refresh} error={refreshError} loading={refreshing}/>}</>}
       {sub === "history" && (
         <><HistoryTable history={history} pmap={pmap} ws={ws} /><MissedByBugPanel /></>
       )}

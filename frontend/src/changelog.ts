@@ -4,7 +4,7 @@
 // commit log); every release bumps APP_VERSION here AND in package.json,
 // backend/zargar/__init__.py and backend/pyproject.toml.
 
-export const APP_VERSION = "0.9.87";
+export const APP_VERSION = "0.9.88";
 
 export type ChangeTag = "major" | "new" | "improved" | "fixed" | "security";
 
@@ -17,6 +17,12 @@ export interface Release {
 }
 
 export const CHANGELOG: Release[] = [
+  {version:"0.9.88",date:"2026-12-23",title:"Exit Plan recovery and price alerts",items:[
+    {tag:"fixed",text:"Exit Plans request a new holdings check after a disconnect. Missing currency conversion no longer blocks an exit when shares are verified."},
+    {tag:"new",text:"Missing prices trigger an alert after a minute during trading hours. Look under Needs review for affected plans."},
+    {tag:"fixed",text:"Protective exits retry confirmed refusals with a limit. Missed timed sales expire at the end of their session."},
+    {tag:"fixed",text:"Delegation renewals carry forward outstanding investments. Broker position checks account for outside sales."},
+  ]},
   {version:"0.9.87",date:"2026-12-23",title:"Trades in US dollars settle correctly on Canadian accounts",items:[
     {tag:"fixed",text:"A US stock sold or bought on a Canadian-dollar account (Webull, Wealthsimple) now moves its cash at the exchange rate. Before, US$7,934 was added as C$7,934: the account value dropped at the sale and today's move stayed wrong until the next day."},
   ]},

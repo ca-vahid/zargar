@@ -54,9 +54,11 @@ export function TopBar() {
   const [changelog, setChangelog] = useState(false);
 
   const stale = staleBrokerages(brokerages);
+  const waitingFx = brokerages?.providers.some(p=>!p.disabled && p.accounts.some(a=>!a.closed && a.cashPendingFx));
   // real money is the headline; practice is its own clearly-labeled chip
   const realTotals = useMemo(
-    () => netWorthByCurrency(portfolios, brokerages).filter((t) => t.brokerage > 0),
+    () => netWorthByCurrency(portfolios, brokerages && {...brokerages,providers:brokerages.providers
+      .filter(p=>!p.disabled).map(p=>({...p,accounts:p.accounts.filter(a=>!a.closed)}))}).filter((t) => t.brokerage > 0),
     [portfolios, brokerages]);
   // ONE number in the display currency (2026-10-05): the SnapTrade accounts plus every REAL (kind live) app book -
   // a funded IBKR live book counts; IBKR paper never does
@@ -65,7 +67,7 @@ export function TopBar() {
   const realOne = useMemo(() => {
     const parts: [number, string][] = [];
     const brokeragePids = new Set((brokerages?.providers ?? []).flatMap((pr) => pr.accounts.map((a) => a.portfolioId)));
-    for (const pr of brokerages?.providers ?? []) for (const a of pr.accounts) parts.push([a.equity, a.currency]);
+    for (const pr of brokerages?.providers ?? []) if(!pr.disabled) for (const a of pr.accounts) if(!a.closed) parts.push([a.equity, a.currency]);
     for (const p of portfolios) {
       if (p.kind !== "live" || p.archived || brokeragePids.has(p.id)) continue;
       parts.push([p.equity ?? p.cash, p.baseCurrency ?? "USD"]);
@@ -303,12 +305,12 @@ export function TopBar() {
         inputRef={searchRef}
       />
       <div className="spacer" />
-      {mode === "live" && (realTotals.length > 0 || realOne != null) && (
+      {mode === "live" && (waitingFx || realTotals.length > 0 || realOne != null) && (
         <button className="equity-chip equity-chip--real" onClick={() => setPage("dashboard")}
-          title={stale.length ? "Includes saved figures for " + stale.join(", ") : "Real money across all live accounts in your display currency. Open Dashboard."}>
+          title={stale.length ? "Includes saved figures for " + stale.join(", ") : "Connected accounts in your display currency. Open Dashboard to see all accounts."}>
           <span className="equity-chip-lbl">{stale.length ? "Real · cached" : "Real money"}</span>
           <span className="equity-chip-num">
-            {realOne != null ? fmtCcy(realOne, dispCcy)
+            {waitingFx ? "Awaiting FX" : realOne != null ? fmtCcy(realOne, dispCcy)
               : realTotals.map((t) => fmtCcy(t.brokerage, t.currency)).join("  ·  ")}
           </span>
         </button>

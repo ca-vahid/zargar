@@ -48,7 +48,9 @@ class ExitRunner:
             log.warning("Exit monitor pulse unavailable")
 
     async def _loop(self):
-        ping = os.environ.get("ZARGAR_EXIT_HEARTBEAT_URL", "")
+        ping = os.environ.get("ZARGAR_EXIT_HEARTBEAT_URL") or getattr(
+            getattr(self.engine, "config", None), "exit_heartbeat_url", ""
+        )
         next_ping = 0
         while True:
             for key in list(self.watch):
@@ -142,6 +144,22 @@ class ExitRunner:
                 return await self._cancel(session, p, ts)
             if p.status in ("paused", "stopped", "needs_attention", "finished"):
                 return
+            if st.get("urgent") == "timed" and st.get("session") != str(now.date()):
+                st.pop("urgent")
+                st.pop("retryAfter", None)
+                st.pop("rejections", None)
+                st["step"] = 0
+                if work and work["cause"] == "timed":
+                    st["cancel"] = True
+                await self.save(
+                    session,
+                    p,
+                    ts,
+                    "missed_time",
+                    f"{p.symbol} did not finish selling by the close. The old timed sale expired.",
+                )
+                if st.get("cancel"):
+                    return await self._cancel(session, p, ts)
             if await self._link(session, p, ts, now, issue):
                 return
             held = self.held(p.portfolio_id, p.symbol)
@@ -186,13 +204,42 @@ class ExitRunner:
                     session, p, ts, "Trading halted. Review the plan before resuming."
                 )
             if not self.usable(q, now) or rules.quote_time(q) <= st.get("freshAfter", 0):
-                if work and now.timestamp() - work["sent"] >= self.interval():
-                    return await self._cancel(session, p, ts)
-                if not st.get("blocked"):
-                    st.update(blocked=True, note="Waiting for a fresh bid and ask.")
+                t = now.timestamp()
+                first = st.get("priceDay") != str(now.date())
+                if first:
+                    st.update(
+                        priceDay=str(now.date()),
+                        priceWait=t,
+                        blocked=True,
+                        note="Waiting for a fresh bid and ask.",
+                    )
+                alert = t - st["priceWait"] >= 60 and t - st.get("priceAlert", 0) >= 900
+                if alert:
+                    st["priceAlert"] = t
                     st.pop("breach", None)
-                    return await self.save(session, p, ts, "quote_wait", bump=False)
+                if first or alert:
+                    message = (
+                        f"{p.symbol} cannot sell. No fresh bid and ask for at least a minute."
+                        if alert
+                        else None
+                    )
+                    await self.save(session, p, ts, "quote_wait", message, bump=False)
+                if work and t - work["sent"] >= self.interval():
+                    return await self._cancel(session, p, ts)
                 return
+            if st.pop("priceDay", None):
+                st.pop("priceWait", None)
+                notified = st.pop("priceAlert", None)
+                st.pop("blocked", None)
+                st.pop("note", None)
+                await self.save(
+                    session,
+                    p,
+                    ts,
+                    "quotes_recovered",
+                    f"{p.symbol} has a fresh bid and ask again." if notified else None,
+                    bump=False,
+                )
             old = (p.high_water, st.get("breach"), st.get("urgent"), st.get("blocked"), st.get("session"))
             if st.pop("blocked", None) and st.get("note") != "Waiting for other sales to finish.":
                 st.pop("note", None)
@@ -205,8 +252,15 @@ class ExitRunner:
                     trigger and trigger[0] != work["cause"] and trigger[0] in ("floor", "timed", "now")
                 ):
                     return await self._cancel(session, p, ts)
-            elif trigger and now.timestamp() >= st.get("retryAfter", 0):
-                return await self._send(session, p, ts, trigger, q, now)
+            elif trigger:
+                retry = st.get("targetRefusals", {}).get(trigger[2].id, {}) if trigger[2] else {}
+                until = retry.get("after", 0) if trigger[0] == "target" else st.get("retryAfter", 0)
+                if trigger[0] == "floor" and st.get("retryCause") == "timed":
+                    until = 0
+                    st.pop("retryAfter", None)
+                    st.pop("rejections", None)
+                if now.timestamp() >= until:
+                    return await self._send(session, p, ts, trigger, q, now)
             if not trigger and st.get("note") == "Waiting for other sales to finish.":
                 st.pop("note", None)
             if old != (
@@ -221,12 +275,45 @@ class ExitRunner:
     def interval(self):
         return min(10, max(5, float(self.setting("reprice_seconds", 6))))
 
+    def _request_sync(self, pid, t):
+        """Never wait for network I/O under the plan lock."""
+        e = self.engine
+        pf = e.positions.portfolio(pid) or {}
+        if pf.get("kind") not in ("live", "paper") or not self.standing.s("allow_live", False):
+            return
+        snap = pf.get("venue") == "snaptrade"
+        key = "snaptrade" if snap else pid
+        if t < self.next_sync.get(key, 0):
+            return
+        venue = e.executor_for(pf)
+        if not venue or not venue.connected or e.orders.account_mismatch(pid):
+            return
+        self.next_sync[key] = t + 5
+        if snap:
+            if e.snaptrade_sync:
+                e.snaptrade_sync.request_refresh()
+            return
+        paper = e._paired and pf["kind"] == "paper"
+        if not getattr(venue, "caught_up", False) or e._ibkr_sync_locks[paper].locked():
+            return
+
+        async def sync():
+            try:
+                await e.sync_ibkr_account(paper=paper)
+            except Exception:
+                log.exception("Gateway recovery sync failed")
+
+        task = asyncio.create_task(sync())
+        self.notifications.add(task)
+        task.add_done_callback(self.notifications.discard)
+
     async def _link(self, s, p, ts, now, issue):
         st = p.state
         t = now.timestamp()
         minute = now.hour * 60 + now.minute
         before = is_trading_day(now.date()) and 555 <= minute < 570
         if issue:
+            self._request_sync(p.portfolio_id, t)
             first = not st.get("offline")
             if first:
                 st.pop("breach", None)
@@ -290,6 +377,8 @@ class ExitRunner:
             delta = int(delta)
             w.update(count=int(filled), proceeds=proceeds)
             st["held"] = max(0, st["held"] - delta)
+            st.pop("rejections", None)
+            st.pop("retryAfter", None)
             st["sold"] += delta
             p.remaining_qty -= delta
             if st.get("now") and (w["cause"] == "now" or st.get("cancel")):
@@ -342,6 +431,52 @@ class ExitRunner:
                     st["note"] = "Waiting for a fresh bid and ask."
                     await self.save(s, p, ts, "quote_changed", bump=False)
                     return True
+                if order.status == "REJECTED" and not filled and w["cause"] == "now":
+                    # A manual sale must never be replayed by an automatic retry.
+                    st.pop("now", None)
+                    if st.pop("pauseAfterSale", None):
+                        p.status = "paused"
+                    st["note"] = "Your manual sale was refused. Review the order before trying again."
+                    await self.save(s, p, ts, "refused", st["note"])
+                    return True
+                if order.status == "REJECTED" and not filled and w["cause"] == "target":
+                    # A refusal at a profit target cannot disable or delay the floor.
+                    target = next((x for x in ts if x.id == w["target"] and x.status == "pending"), None)
+                    if target:
+                        retry = st.setdefault("targetRefusals", {}).setdefault(target.id, {"count": 0})
+                        retry["count"] += 1
+                        if retry["count"] <= 3:
+                            delay = 5 * 2 ** (retry["count"] - 1)
+                            retry["after"] = self.clock().timestamp() + delay
+                            st["note"] = f"Target sale refused. Retrying in {delay} seconds."
+                            await self.save(s, p, ts, "retry", st["note"] if retry["count"] == 1 else None)
+                            return True
+                        target.status = "refused"
+                        st["note"] = f"Sale at ${target.price:.2f} repeatedly refused. Review this target."
+                        if (
+                            p.protection["kind"] == "none"
+                            and not p.timed_exit
+                            and not any(x.status == "pending" for x in ts)
+                        ):
+                            p.status = "needs_attention"
+                        await self.save(s, p, ts, "refused", st["note"])
+                    else:
+                        await self.save(s, p, ts, "removed_target_final")
+                    return True
+                if order.status == "REJECTED" and not filled and w["cause"] in ("floor", "timed"):
+                    # Only a terminal venue refusal with no executions can be
+                    # retried. Never retry risk blocks, dry runs or unknowns.
+                    n = st.get("rejections", 0) + 1
+                    st["rejections"] = n
+                    if n <= 3:
+                        delay = 5 * 2 ** (n - 1)
+                        st.update(
+                            retryCause=w["cause"],
+                            retryAfter=self.clock().timestamp() + delay,
+                            note=f"Sale refused. Retrying in {delay} seconds.",
+                        )
+                        await self.save(s, p, ts, "retry", f"{p.symbol} {st['note']}" if n == 1 else None)
+                        return True
                 if order.status in ("REJECTED", "REJECTED_RISK", "DRY_RUN"):
                     await self.attention(
                         s, p, ts, "Sale was refused. Check your broker and available shares."

@@ -23,7 +23,7 @@ from .domain import now_ms
 from .events import Journal
 from .fx import FxService, currency_for_symbol
 from .marketdata import QuoteCache
-from .models import BrokerageAccount, EquityPoint, Event, Portfolio, Position
+from .models import BrokerageAccount, EquityPoint, Event, Portfolio, Position, StandingOrder
 from .options import occ
 
 ET = ZoneInfo("America/New_York")
@@ -84,6 +84,8 @@ class PositionKeeper:
         self._journal = journal
         self._quotes = quotes
         self.fx = FxService(quotes)
+        self._verified_equity: dict[str,float] = {}
+        self._pending_fx: set[str] = set()
         self.write_locks = defaultdict(asyncio.Lock)  # serialize fills and broker sync per book
         self._revisions: dict[str, int] = {}
         self._portfolios: dict[str, dict] = {}
@@ -93,10 +95,17 @@ class PositionKeeper:
     # --- loading ------------------------------------------------------------
     async def load(self) -> None:
         async with self._sf() as session:
-            venues = {
-                acct.portfolio_id: acct.venue
-                for acct in (await session.execute(select(BrokerageAccount))).scalars()
-            }
+            venues = {}
+            for acct in (await session.execute(select(BrokerageAccount))).scalars():
+                pid = acct.portfolio_id
+                venues[pid] = acct.venue
+                if acct.venue == "snaptrade":
+                    if (acct.meta or {}).get("pendingFx") or (acct.meta or {}).get("walletFx"):
+                        self._pending_fx.add(pid)
+                    previous = await session.scalar(select(EquityPoint.equity).where(
+                        EquityPoint.portfolio_id == pid).order_by(EquityPoint.ts.desc()).limit(1))
+                    if previous is not None:
+                        self._verified_equity[pid] = float(previous)
             for p in (await session.execute(select(Portfolio))).scalars():
                 self._portfolios[p.id] = {
                     "id": p.id, "name": p.name, "kind": p.kind, "cash": p.cash,
@@ -300,17 +309,32 @@ class PositionKeeper:
             if pos["avgCost"] > 0 else 0.0,
         }
 
+    def valuation_ready(self, pid: str) -> bool:
+        pf = self._portfolios.get(pid, {})
+        if pf.get("venue") != "snaptrade":
+            return True
+        base = pf.get("baseCurrency") or "USD"
+        return pid not in self._pending_fx and all(
+            self.fx.rate(self._pos_currency(p), base, max_age_ms=4*86_400_000) is not None
+            for (book,_,_),p in self._positions.items() if book==pid and abs(p["qty"])>1e-9
+        )
+
     async def equity(self, pid: str) -> float:
         """Cash + positions, each converted into the portfolio's base currency."""
         p = self._portfolios.get(pid)
         if p is None:
             return 0.0
         base = (p.get("baseCurrency") or "USD").upper()
+        if not self.valuation_ready(pid):
+            # Cached display only. Never feed an incomplete point to limits,
+            # the loss circuit breaker or the historical equity series.
+            return self._verified_equity.get(pid, p["cash"])
         total = p["cash"]
         for (ppid, _sym, _st), pos in self._positions.items():
             if ppid != pid or abs(pos["qty"]) < 1e-9:
                 continue
             total += self._pos_value(pos, base)
+        self._verified_equity[pid] = total
         return total
 
     async def gross_exposure(self, pid: str) -> float:
@@ -390,13 +414,15 @@ class PositionKeeper:
             return self._day_start_equity.setdefault(key, shifted) or None
         # a book with no samples at all: anchor on live equity once prices are
         # real, exactly as the old path did — but never on avgCost fallbacks
-        if not self._quotes_ready(pid):
+        if not self.valuation_ready(pid) or not self._quotes_ready(pid):
             return None
         eq = await self.equity(pid)
         return self._day_start_equity.setdefault(key, eq) or None
 
     async def daily_loss_pct(self, pid: str) -> float | None:
         """Percent change of equity vs this ET day's opening equity."""
+        if not self.valuation_ready(pid):
+            return None
         start = await self.day_start_equity(pid)
         if not start or start <= 0:
             return None
@@ -465,7 +491,22 @@ class PositionKeeper:
         # (US$7,934) on the CAD Webull book credited C$7,934: equity fell C$3,400 at the fill, "today" read red on
         # an up day, and the next broker sync booked the missing FX as an anchor shift instead of a correction.
         base = str(self._portfolios[portfolio_id].get("baseCurrency") or "USD").upper()
-        pf_row.cash -= self.fx.convert(signed * price * mult + commission, self._pos_currency(pos), base)
+        amount = signed * price * mult + commission
+        currency = self._pos_currency(pos)
+        if (self._portfolios[portfolio_id].get("venue") == "snaptrade"
+                and self.fx.rate(currency,base,max_age_ms=4*86_400_000) is None):
+            # A confirmed sale must still reduce shares. Keep its cash leg in
+            # native units until a wallet sync can settle it at a known rate.
+            link = await session.scalar(select(BrokerageAccount).where(
+                BrokerageAccount.portfolio_id==portfolio_id).with_for_update())
+            if link is None:
+                raise ValueError("Missing brokerage link for settlement")
+            pending = dict((link.meta or {}).get("pendingFx",{}))
+            pending[currency] = pending.get(currency,0.0)+amount
+            link.meta = {**(link.meta or {}),"pendingFx":pending}
+            pos["pendingFx"] = True
+        else:
+            pf_row.cash -= self.fx.convert(amount,currency,base)
         evt = self._journal.stage(session, ev.POSITION_UPDATED,
             {"symbol": symbol, "qty": pos["qty"], "avgCost": round(pos["avgCost"], 4),
              "realizedDelta": round(realized_delta, 2), "commission": commission},
@@ -474,6 +515,8 @@ class PositionKeeper:
 
     def apply_committed_fill(self, change):
         key, pos, cash, _ = change
+        if pos.pop("pendingFx",False):
+            self._pending_fx.add(key[0])
         self._positions[key] = pos
         self._portfolios[key[0]]["cash"] = cash
         self._revisions[key[0]] = self.revision(key[0]) + 1
@@ -494,14 +537,14 @@ class PositionKeeper:
 
     async def sync_portfolio_state(self, pid: str, *, cash: float, positions: list[dict],
                                    source: str = "snaptrade", expected_revision: int | None = None,
-                                   binding_ok: Callable[[], bool] | None = None) -> dict:
+                                   binding_ok: Callable[[], bool] | None = None, wallet_fx=False) -> dict:
         async with self.write_locks[pid]:
             if expected_revision is not None and self.revision(pid) != expected_revision:
                 raise StalePortfolioSnapshot
             return await self._sync_locked(pid, cash=float(cash), positions=positions, source=source,
-                                           binding_ok=binding_ok)
+                                           binding_ok=binding_ok, wallet_fx=wallet_fx)
 
-    async def _sync_locked(self, pid, *, cash, positions, source, binding_ok=None):
+    async def _sync_locked(self, pid, *, cash, positions, source, binding_ok=None, wallet_fx=False):
         """Stage one book and its audit records together. Readers see only committed state."""
         pf = self._portfolios.get(pid)
         if pf is None:
@@ -540,13 +583,20 @@ class PositionKeeper:
         # valuation fallback here, even though its new average cost is zero.
         base = str(pf.get("baseCurrency") or "USD").upper()
         holdings_delta = 0.0
+        pending = {}
+        snap = pf.get("venue")=="snaptrade"
         for change in changes:
             dq = change["qtyAfter"] - change["qtyBefore"]
             if abs(dq) < 1e-9:
                 continue
             key = (pid, change["symbol"], change["secType"])
             pos = self._positions[key] if change["qtyAfter"] == 0 and key in self._positions else staged[key]
-            holdings_delta += self.fx.convert(dq * self._mark(pos) * _mult(key[2]), self._pos_currency(pos), base)
+            amount = dq * self._mark(pos) * _mult(key[2])
+            currency = self._pos_currency(pos)
+            if snap and self.fx.rate(currency,base,max_age_ms=4*86_400_000) is None:
+                pending[currency] = pending.get(currency,0.0)+amount
+            else:
+                holdings_delta += self.fx.convert(amount,currency,base)
         cash_delta = cash - pf["cash"]
         shift = cash_delta + holdings_delta
         today = dt.datetime.now(tz=ET).date().isoformat()
@@ -569,6 +619,20 @@ class PositionKeeper:
                     session.add(row)
                 row.qty, row.avg_cost, row.realized_pnl = pos["qty"], pos["avgCost"], pos["realizedPnl"]
             pf_row.cash = cash
+            if snap:
+                link = await session.scalar(select(BrokerageAccount).where(
+                    BrokerageAccount.portfolio_id==pid).with_for_update())
+                if link is not None:
+                    for cur,value in (link.meta or {}).get("pendingFx",{}).items():
+                        rate = self.fx.rate(cur,base,max_age_ms=4*86_400_000)
+                        if rate is None or wallet_fx:
+                            pending[cur]=pending.get(cur,0.0)+value
+                        else:
+                            holdings_delta += value*rate
+                    # The broker cash delta already includes any fills whose
+                    # FX was deferred. Offset that component exactly once.
+                    shift = cash_delta + holdings_delta
+                    link.meta={**(link.meta or {}),"pendingFx":pending,"walletFx":wallet_fx}
             if abs(shift) >= 0.005:
                 events.append(self._journal.stage(session, ev.DAY_ANCHOR_SHIFTED, {
                     "day": today, "delta": round(shift, 2), "cashDelta": round(cash_delta, 2),
@@ -581,10 +645,25 @@ class PositionKeeper:
                 events.append(self._journal.stage(session, ev.POSITION_RECONCILED, change,
                                                   aggregate_type="position",
                                                   aggregate_id=f"{pid}:{change['symbol']}", portfolio_id=pid))
+            # An authoritative sync can observe a sale outside the app, even
+            # when there is no local lot row to emit a quantity delta for.
+            delegated = await session.scalars(select(StandingOrder.symbol).distinct().where(
+                StandingOrder.portfolio_id == pid, StandingOrder.side == "BUY",
+                StandingOrder.armed_by.startswith("claude:delegation:")))
+            quantities = {sym: max(0.0, staged.get((pid, sym, "STK"), {}).get("qty", 0.0))
+                          for sym in delegated}
+            if quantities:
+                events.append(self._journal.stage(
+                    session, "DelegationStockSnapshot", {"quantities": quantities, "source": source},
+                    aggregate_type="portfolio", aggregate_id=pid, portfolio_id=pid))
             if binding_ok is not None and not binding_ok():
                 raise StalePortfolioSnapshot
             await session.commit()
             # No await between the successful commit and installing all three projections.
+            if wallet_fx or pending:
+                self._pending_fx.add(pid)
+            else:
+                self._pending_fx.discard(pid)
             self._positions.update(staged)
             pf["cash"] = cash
             if abs(shift) >= 0.005 and day_key in self._day_start_equity:
@@ -607,7 +686,7 @@ class PositionKeeper:
         out = []
         async with self._sf() as session:
             for pid in tuple(self._portfolios):
-                if pid not in self._portfolios:
+                if pid not in self._portfolios or not self.valuation_ready(pid):
                     continue
                 eq = await self.equity(pid)
                 cash = self._portfolios[pid]["cash"]

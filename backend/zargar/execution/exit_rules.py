@@ -182,6 +182,8 @@ def decide(plan, targets, state, quote, now, confirmations):
     floor = floor_price(plan.protection, plan.high_water)
     if floor and bid <= floor:
         count, last = state.get("breach", [0, 0])
+        if stamp - last >= 60_000:
+            count, last = 0, 0
         if not last or stamp - last >= 1000:
             count += 1
             state["breach"] = [count, stamp]

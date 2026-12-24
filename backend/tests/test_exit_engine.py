@@ -368,17 +368,35 @@ async def test_runner_works_without_browser(desk, monkeypatch):
     d = desk
     monkeypatch.delenv("ZARGAR_EXIT_HEARTBEAT_URL", raising=False)
     await d.create()
+    # Observe the two specified latency budgets directly. Polling Postgres
+    # here competed with the runner and measured a separate reader's latency.
+    loop = asyncio.get_running_loop()
+    decision = loop.create_future()
+    submitted = loop.create_future()
+    send = d.svc._send
+    submit = d.eng.sim_executor.submit
+
+    async def observe_decision(*args):
+        decision.set_result(loop.time())
+        return await send(*args)
+
+    async def observe_submit(order):
+        submitted.set_result(loop.time())
+        return await submit(order)
+
+    monkeypatch.setattr(d.svc, "_send", observe_decision)
+    monkeypatch.setattr(d.eng.sim_executor, "submit", observe_submit)
     await d.svc.start()
     try:
+        start = loop.time()
         d.quote(155, 1)
-        async with asyncio.timeout(1):
-            while not await d.orders():
-                await asyncio.sleep(0.01)
+        chosen = await asyncio.wait_for(decision, 3)
+        sent = await asyncio.wait_for(submitted, 3)
+        assert chosen - start <= 1
+        assert sent - chosen <= 1
+        await d.svc.running[d.key]
         (order,) = await d.orders()
-        assert order.status in ("NEW", "ACCEPTED", "SUBMITTED")
-        async with asyncio.timeout(1):
-            while (await d.orders())[0].status != "ACCEPTED":
-                await asyncio.sleep(0.01)
+        assert order.status == "ACCEPTED"
     finally:
         await d.svc.stop()
 
@@ -423,7 +441,7 @@ async def test_broker_disconnect_alert_throttle_and_preopen(desk, monkeypatch):
     assert notify.await_count == 3
 
 
-async def test_takeover_releases_simulated_stop_before_plan(rig):  # noqa: F811
+async def test_takeover_releases_simulated_stop_before_plan(rig, monkeypatch):  # noqa: F811
     from .test_position_venue_stop_resize import _adopt
 
     eng, standing = rig
@@ -438,6 +456,13 @@ async def test_takeover_releases_simulated_stop_before_plan(rig):  # noqa: F811
     with pytest.raises(Conflict):
         await svc.create(spec, "unauthorized")
     assert await eng.orders.sell_available(old.portfolio_id, "AUTH") == 0
+    # The plan clock is a fixed trading day. Do not surrender a resting
+    # stop when the simulated feed is reporting a different day.
+    with pytest.raises(Conflict, match="fresh bid"):
+        await svc.create({**spec, "takeOver": True}, "without-prices")
+    original = eng.quotes.get
+    q = Quote("AUTH", bid=150, ask=150.01, last=150, ts=int(OPEN_NOW.timestamp() * 1000))
+    monkeypatch.setattr(eng.quotes, "get", lambda symbol: q if symbol == "AUTH" else original(symbol))
     result = await svc.create({**spec, "takeOver": True}, "authorized")
     assert result["status"] == "active"
     async with eng.sf() as s:

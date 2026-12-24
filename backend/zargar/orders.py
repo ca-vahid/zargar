@@ -298,10 +298,25 @@ class OrderManager:
         """Uncertain, NEW and cancel-pending sells retain their unfilled shares."""
         terminal = [s.value for s in OrderStatus if s.is_terminal]
         async with self._report_lock, self._sf() as session:
-            sells = (await session.execute(select(Order.id, Order.qty, Order.filled_qty).where(
+            sells = (await session.execute(select(Order.id, Order.qty, Order.filled_qty, Order.oca_group,
+                                                   Order.source, Order.status, Order.parent_id).where(
                 Order.portfolio_id == pid, Order.symbol == symbol, Order.sec_type == "STK",
                 Order.side == "SELL", Order.status.notin_(terminal)))).all()
-            reserved = sum(max(0, qty - (filled or 0)) for oid, qty, filled in sells if oid != exclude)
+            # Only native mutually exclusive brackets share a reservation. SnapTrade
+            # sends standalone orders. Unknown legs always reserve independently.
+            book = self._positions.portfolio(pid) or {}
+            native = book.get("kind") in ("sim", "shadow") or book.get("venue") == "ibkr"
+            groups = {}
+            reserved = 0.0
+            for oid, qty, filled, group, source, status, parent in sells:
+                if oid == exclude:
+                    continue
+                left = max(0, qty - (filled or 0))
+                if native and group and source == "bracket" and status in ("ACCEPTED", "PARTIALLY_FILLED"):
+                    groups[group, parent] = max(groups.get((group, parent), 0), left)
+                else:
+                    reserved += left
+            reserved += sum(groups.values())
             return max(0.0, self._held_long(pid, symbol, "STK") - reserved)
 
     async def place(self, intent: OrderIntent, *, before_submit: Callable[[], None] | None = None,
@@ -410,8 +425,9 @@ class OrderManager:
                 extra=extra_out or None)
 
         # ---- risk gate -----------------------------------------------------
-        class _P:  # RiskGate expects .kind
+        class _P:  # RiskGate uses the authoritative account kind and venue.
             kind = portfolio["kind"]
+            venue = portfolio.get("venue")
         verdict = await self._risk.evaluate(intent, _P)
         if sell_room is not None and intent.qty > sell_room + 1e-9:
             from .risk import RiskCheck, RiskVerdict

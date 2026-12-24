@@ -12,6 +12,15 @@ runtime ones to `execution.*`).
 
 ## 1. Invariants (the runner core is deliberately un-hookable here)
 
+### Exit recovery and account currency (2026-12-23, 0.9.88 review)
+
+- An Exit Plan requests a new authoritative holdings read on reconnect. Account identity, authorization, post-fault holdings and a new tradable quote are required. Missing wallet FX alone cannot veto a verified sale. A failed or incomplete holdings response is never permission to sell.
+- On SnapTrade, missing exchange rates keep cash and valuation pending. The portfolio retains native settlement adjustments until a verified sync. Suppress new purchases, equity samples and daily-loss calculations based on incomplete figures. The shared sync worker retries currency conversion after 15 seconds.
+- Count the largest remaining confirmed leg within a native stock bracket. Reserve independent and uncertain orders separately. Standing buys with managed exits and a personal plan must not compete, regardless of which is armed first.
+- New delegations carry remaining cost and commitments from earlier grants for accounts in scope. Only confirmed executions and committed broker holdings snapshots can reduce invested cost. Treat unexplained additional inventory as older personal lots for FIFO.
+- A refused, terminal, zero-fill automated sale can retry after 5, 10 and 20 seconds. An unknown response never qualifies. Keep the original reservation until final evidence. A manual sale is never replayed automatically.
+- Regression coverage lives in `test_exit_recovery.py`, `test_exit_engine.py`, `test_snaptrade_freshness.py` and the offline browser scenarios.
+
 ### Stock exit reservations and ownership (2026-12-23)
 
 - The ANT regression in `test_exit_plans.py` admitted 150 shares of simultaneous sales against 100 held before the fix. Serialize stock sells by portfolio and symbol, reserve all outstanding shares through final broker evidence and recheck at submission. RiskGate also bounds a reducing sale by the holding. A cancel request alone releases no quantity.
