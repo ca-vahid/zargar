@@ -123,6 +123,14 @@ and spreads whole shares over every covered account. It saves the plan; it order
 6. **The past-year test, always, in one line:** see below. Then the choices: **"go"**, **"go with offers"** (each waits
    3 days for its lower price; some may not fill), **"half"**, **"without GE"**.
 
+**Holidays and short weeks:** read `calendar` on every plan and card. Name the closed days and early closes inside the hold in one
+line. Sessions, offers and the hold already skip closed days. When `quietYearEnd` is true, say what the last week of the year
+has been like (measured 2026-12-25): volume about 40% lower and daily swings about 30% smaller; an offer below the price filled
+within 3 sessions 36% of the time, not the usual 49% (53 stocks, 16 years), so the card's offer odds are too high that week;
+QQQ rose from the first open after Christmas to the year's last close in only 9 of 26 years, average -0.5% (error 0.4%, so
+weak evidence). Suggest half now and half on the first session of January. A stop does not sell while the market is
+closed and can fill lower after a long weekend. Look up the big news days inside the hold (Fed, jobs, inflation).
+
 Fewer than 3 stocks, or `problem`: say so plainly; do not fill the gap with weaker names. A single "best idea" is the plan's
 stock with the best odds: show its own card.
 

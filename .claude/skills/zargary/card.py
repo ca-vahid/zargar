@@ -276,6 +276,20 @@ def last_hold_day(start: str, hold: int) -> str:
         d += dt.timedelta(days=1)
 
 
+def calendar(start: str, end: str) -> dict:
+    """What is unusual between the buy and the end of the hold: closed days, early closes, the quiet week after Christmas."""
+    from zargar.marketstructure.market_calendar import is_early_close, is_trading_day
+    a, b = dt.date.fromisoformat(start), dt.date.fromisoformat(end)
+    monday = a - dt.timedelta(days=a.weekday())
+    week = [monday + dt.timedelta(days=i) for i in range(5)]
+    days = [a + dt.timedelta(days=i) for i in range(max((b - a).days, (week[-1] - a).days) + 1)]
+    say = lambda d: f"{d:%a} {d.isoformat()}"
+    return {"sessionsInBuyWeek": sum(map(is_trading_day, week)), "sessionsLeftInBuyWeek": sum(is_trading_day(d) for d in week if d >= a),
+            "closed": [say(d) for d in days if d.weekday() < 5 and not is_trading_day(d)],
+            "closesAt13": [say(d) for d in days if is_early_close(d)],
+            "quietYearEnd": a.month == 12 and a.day >= 26}
+
+
 # ---------------------------------------------------------------- the card
 def study(sym: str, bars, index, hold: int, trail: float | None = None) -> dict:
     a = atr_pct(bars)
@@ -349,6 +363,7 @@ def card(a) -> dict:
         out["price"], out["session"] = price, quote.get("session") or "last close"
         start = a.on or (cal.get("date") if not cal.get("openNow") else now.date().isoformat())
         out["buyOn"], out["holdEnds"] = start, last_hold_day(start, a.hold)
+        out["calendar"] = calendar(start, out["holdEnds"])
         acc = money_view(app)
         name = a.account or max(acc, key=lambda k: acc[k]["usd"])
         if not acc[name]["cashConfirmed"]:
@@ -512,6 +527,7 @@ def plan(a) -> dict:
     app = App()
     acc, so = money_view(app), app.get("/api/standing?open_only=true")
     out = {"madeET": now.strftime("%Y-%m-%d %H:%M"), "buyOn": start, "holdEnds": end, "holdSessions": a.hold,
+           "calendar": calendar(start, end),
            "canSpend": spendable(acc, so), "rules": app.get("/api/settings").get("trading.house_rules")}
     grant = next((g for g in so["delegations"] if g["active"]), None)
     free = {k: v["freeUsd"] for k, v in out["canSpend"]["accounts"].items() if not v["needsOwnApproval"]}

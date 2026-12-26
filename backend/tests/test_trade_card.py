@@ -85,6 +85,15 @@ def test_edge_needs_a_real_margin():
     assert card.edge(f(-1.4), f(4.6), .9) == "mixed" and card.edge(f(5), None, .9) == "mixed"
 
 
+def test_calendar_names_closed_days_and_the_quiet_week():
+    c = card.calendar("2026-12-28", "2027-01-19")
+    assert c["closed"] == ["Fri 2027-01-01", "Mon 2027-01-18"] and c["closesAt13"] == [] and c["quietYearEnd"]
+    assert c["sessionsInBuyWeek"] == c["sessionsLeftInBuyWeek"] == 4
+    c = card.calendar("2026-11-25", "2026-11-25")                              # the rest of the buy week counts too
+    assert c["closed"] == ["Thu 2026-11-26"] and c["closesAt13"] == ["Fri 2026-11-27"] and not c["quietYearEnd"]
+    assert c["sessionsInBuyWeek"] == 4 and c["sessionsLeftInBuyWeek"] == 2
+
+
 def test_calendar_and_limits():
     import pytest
     assert card.last_hold_day("2026-12-24", 2) == "2026-12-28"                 # Christmas and the weekend do not count
