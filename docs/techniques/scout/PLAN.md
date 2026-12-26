@@ -366,7 +366,7 @@ information.
 
 **Also available (not Scout):** every armed standing-order BUY is checked in the background and shown on its card
 (`execution.standing_orders.trade_check*`, never blocks); the Standing orders page's Trade check box and
-`GET /api/trade-check/{symbol}` check any stock; Claude Code skills in `.claude/skills/` (`/trade-check`,
+`GET /api/trade-check/{symbol}` check any stock; Claude Code skills in `.claude/skills/` (`/zargary`,
 `/trader-news`, `/trader-analyst` with the user's SEC contact in the gitignored `trader/config.json`, and the intraday
 `/trader-scanner`, `/trader-entry`, `/trader-exit`, `/trader-timemachine`). Not adopted (2026-12-06): the paid-data
 `claude-trading-skills` (FMP), TradingAgents (multi-agent debate - cost) and Kronos (candle forecasts - no proven edge);
