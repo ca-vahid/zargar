@@ -1,6 +1,6 @@
 """Trade check (2026-12-06, user decision): the odds of a swing buy before it goes in - INFORMATION ONLY, never a gate.
 
-Port of `.claude/skills/trade-check/tradecheck.py` onto the app's own daily bars:
+Port of `.claude/skills/zargary/tradecheck.py` onto the app's own daily bars:
 - snapshot: price, the day's move, 1m/3m change, 20-day daily volatility, distance from the 50/200-day averages;
 - Monte Carlo: `replays` paths of `days` trading days, each day a whole REAL day of the stock (gap, high, low,
   close relative to the prior close, so an intraday touch of the stop counts; a day touching both stop and target
