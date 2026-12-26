@@ -94,6 +94,16 @@ def test_calendar_names_closed_days_and_the_quiet_week():
     assert c["sessionsInBuyWeek"] == 4 and c["sessionsLeftInBuyWeek"] == 2
 
 
+def test_the_rest_of_a_plan_can_go_in_one_stock():
+    import pytest
+    rows = trade.rest_specs("ANT", 100, 18, 10_000, {"big": 9_000, "small": 1_100, "tiny": 300}, "2026-12-28", over=3)
+    assert [(o["portfolioId"], o["qty"]) for o in rows] == [("small", 10), ("big", 86)]       # tiny: under $500, left out
+    assert all(o["maxPrice"] == 103 and o["stopLossPct"] == 18 and o["startsOn"] == "2026-12-28" for o in rows)
+    assert sum(o["qty"] for o in trade.rest_specs("ANT", 100, 18, 2_000, {"big": 9_000}, "2026-12-28")) == 20
+    with pytest.raises(SystemExit):
+        trade.rest_specs("ANT", 100, 18, 10_000, {"tiny": 300}, "2026-12-28")
+
+
 def test_calendar_and_limits():
     import pytest
     assert card.last_hold_day("2026-12-24", 2) == "2026-12-28"                 # Christmas and the weekend do not count

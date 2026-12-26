@@ -139,6 +139,12 @@ year. Average +0.8% against +0.5% for QQQ, with an error of about 1.5%, so **no 
 The balancer did its job: a bad plan (1 in 10) lost 3.6% with it and 6.1% without, and when QQQ fell by more than 1% (3.4% on
 average) plans lost 0.3% with it and 1.2% without. A good plan (1 in 5) made 3.2% with it and 5.0% without: that is the price. The odds in `whole` come from stocks chosen for doing well, so they look better than real life.
 
+**"Half the plan and the rest in ANT":** `trade.py plan --part 50 --rest ANT --over 3`. It adds the stock with the money of the part
+left out, with its own stop. `--over` is how far above the last price it may be bought: 1 for a calm stock, 3 for a wild one.
+
+**A plan of two or more stocks is a bundle** on the Watch page of the website and the phone app: waiting, bought, profit now,
+stop, sold. `--name` names it. Tell the owner to look there.
+
 **On "go":** `trade.py plan --go`; with offers `trade.py plan --offers --go`; also `--part 50`, `--skip GE`. Run it without `--go`
 first and check it matches what was said. All buys are armed together. Then `protect` each stock in each account as it fills,
 with its own `stopPct`, and report every one. A plan from an earlier day is refused: make a new one.

@@ -93,6 +93,20 @@ def plan_specs(saved: dict, books: dict, today: str, offers=False, skip=(), part
     return out
 
 
+def rest_specs(sym: str, price: float, stop: float, money: float, free: dict[str, float], on: str, over: float = 1) -> list[dict]:
+    """Put `money` in one more stock, over the accounts: `free` is what each still has after the plan's own buys.
+    `over` is how far above the last price it may be bought; a stock with big daily swings needs more than 1 %."""
+    top, left, out = round(price * (1 + over / 100), 2), int(money / price), []
+    for pid in sorted(free, key=free.get):                      # small accounts first: the big one can always take the rest
+        n = min(left, int(free[pid] / (top * 1.005)))
+        if n * price >= 500:
+            out.append(buy_spec(pid, sym, n, top, stop, on))
+            left -= n
+    if not out:
+        raise SystemExit(f"No account has room for {sym} after the plan's own buys")
+    return out
+
+
 def over_limit(cost: float, grant: dict | None) -> str | None:
     if not grant:
         return None
@@ -145,6 +159,9 @@ def main(argv=None):
     ap.add_argument("--offers", action="store_true", help="plan: wait for each stock's lower price")
     ap.add_argument("--skip", default="", help="plan: leave these out, for example GE,V")
     ap.add_argument("--part", type=float, default=100, help="plan: buy this %% of every position")
+    ap.add_argument("--rest", help="plan: with --part, put the money of the part left out in this stock, for example ANT")
+    ap.add_argument("--over", type=float, default=1, help="plan: %% above the last price the --rest stock may be bought")
+    ap.add_argument("--name", help="plan: the bundle's name on the Watch pages")
     ap.add_argument("--go", action="store_true")
     a = ap.parse_args(argv)
     api = Api()
@@ -184,6 +201,19 @@ def main(argv=None):
         specs = plan_specs(saved, books, datetime.now(et).date().isoformat(), a.offers,
                            {s.strip().upper() for s in a.skip.split(",")}, a.part, until)
         free = card.spendable(acc, so)["accounts"]
+        if a.rest:
+            sym = a.rest.upper()
+            if a.part >= 100 or sym in {o["symbol"] for o in specs}:
+                raise SystemExit("--rest needs --part under 100 and a stock that is not in the plan")
+            bars = card.daily(sym)
+            q = (api.get("/api/quotes?symbols=" + sym) or {}).get(sym) or {}
+            price = q.get("ask") if card.next_session(datetime.now(et)).get("openNow") else None
+            px = {o["symbol"]: o["cost"] / o["shares"] for o in saved["orders"]}
+            money = sum(o["cost"] for o in saved["orders"]) - sum(o["qty"] * px[o["symbol"]] for o in specs)
+            room = {pid: free[k]["freeUsd"] - sum(o["qty"] * o["maxPrice"] for o in specs if o["portfolioId"] == pid)
+                    for k, pid in books.items() if pid in grant["portfolioIds"]}
+            specs += rest_specs(sym, price or bars[-1]["c"], a.stop_pct or card.stop_pct(card.atr_pct(bars)), money, room,
+                                saved["buyOn"], a.over)
         for k, pid in books.items():
             need = sum(o["qty"] * o["maxPrice"] for o in specs if o["portfolioId"] == pid)
             if need > free[k]["freeUsd"]:
@@ -196,7 +226,7 @@ def main(argv=None):
                 f"{o['startsOn']} to {o['expiresOn']}" for o in specs]
         if not a.go:
             return say({"wouldBuy": show, "most": round(sum(o["qty"] * o["maxPrice"] for o in specs), 2)})
-        p = api.post("/api/standing/plan", {"name": f"zargary plan {saved['buyOn']}", "orders": specs})
+        p = api.post("/api/standing/plan", {"name": a.name or f"Bundle for {datetime.fromisoformat(saved['buyOn']):%a %b %d}", "orders": specs})
         api.post(f"/api/standing/plan/{p['planId']}/arm", {"confirm": grant["confirm"]})
         time.sleep(3)
         rows = [o for o in api.get("/api/standing")["orders"] if o["planId"] == p["planId"]]
